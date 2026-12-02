@@ -1,11 +1,2 @@
-
 [advisories]
 ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2024-0449"]
-
-
-# RUSTSEC-2024-0449 (unsafe-libyaml, pulled by serde_yaml 0.9) reports
-# unmaintained status, not a known vulnerability. VCLI uses serde_yaml only at
-# explicit configuration/target/plugin file boundaries; no untrusted network
-# YAML is parsed, and malformed input is returned as a structured error. Keep
-# the audit gate green while a replacement crate is evaluated in a separate PR.
-# Do not add new serde_yaml call sites.
