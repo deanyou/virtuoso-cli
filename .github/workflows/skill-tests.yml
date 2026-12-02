@@ -25,6 +25,11 @@ on:
       - ".github/workflows/skill-tests.yml"
       - ".github/scripts/run-skill-tests.sh"
 
+# A newer commit supersedes an older PR skill run; keep main-branch evidence.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   python:
     name: Skill tests (py${{ matrix.python-version }})
