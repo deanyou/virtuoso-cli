@@ -7,16 +7,16 @@ name: Integration Matrix
 # does not mask another.
 
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
 
 # Cancel superseded checks on the same pull request, while never cancelling
 # a main-branch run that is the source of release evidence.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
 
 env:
   CARGO_TERM_COLOR: always
@@ -38,4 +38,3 @@ jobs:
         run: cargo build ${{ matrix.features != 'default' && format('--features {0}', matrix.features) || '' }}
       - name: Test
         run: cargo test ${{ matrix.features != 'default' && format('--features {0}', matrix.features) || '' }}
-
