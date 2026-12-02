@@ -1,6 +1,12 @@
 name: CI
 
 on:
+
+# Cancel superseded checks on the same pull request, while never cancelling
+# a main-branch run that is the source of release evidence.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
   push:
     branches: [main]
   pull_request:
@@ -81,3 +87,4 @@ jobs:
       - run: cargo check --features native-ssh --all-targets
       - run: cargo test --features native-ssh --all-targets
       - run: cargo clippy --features native-ssh --all-targets -- -D warnings
+
