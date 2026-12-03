@@ -1292,7 +1292,8 @@ mod tests {
     // genuine SFTP implementation. Runs on every platform via the step 7 matrix.
 
     use russh_sftp::protocol::{
-        Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode, Version,
+        Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status, StatusCode,
+        Version,
     };
     use russh_sftp::server::Handler;
     use std::collections::HashMap;
@@ -1305,7 +1306,7 @@ mod tests {
     #[derive(Default)]
     struct MemFs {
         files: Mutex<HashMap<String, Vec<u8>>>,
-        handles: Mutex<HashMap<String, String>>,
+        handles: Mutex<HashMap<SftpHandle, String>>,
         next_handle: Mutex<u32>,
     }
 
@@ -1341,7 +1342,7 @@ mod tests {
             }
             let mut n = self.next_handle.lock().unwrap();
             *n += 1;
-            let hid = format!("h{id}-{}", *n);
+            let hid = SftpHandle::from(format!("h{id}-{}", *n));
             self.handles.lock().unwrap().insert(hid.clone(), filename);
             Ok(Handle { id, handle: hid })
         }
@@ -1349,7 +1350,7 @@ mod tests {
         async fn write(
             &mut self,
             id: u32,
-            handle: String,
+            handle: SftpHandle,
             offset: u64,
             data: Vec<u8>,
         ) -> Result<Status, Self::Error> {
@@ -1378,7 +1379,7 @@ mod tests {
         async fn read(
             &mut self,
             id: u32,
-            handle: String,
+            handle: SftpHandle,
             offset: u64,
             len: u32,
         ) -> Result<Data, Self::Error> {
@@ -1402,7 +1403,7 @@ mod tests {
             })
         }
 
-        async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+        async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
             self.handles.lock().unwrap().remove(&handle);
             Ok(Status {
                 id,
@@ -1412,7 +1413,7 @@ mod tests {
             })
         }
 
-        async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+        async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
             let filename = self
                 .handles
                 .lock()
