@@ -22,7 +22,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy -- -D warnings
       - run: cargo clippy --features daemon -- -D warnings
-      - run: cargo clippy --features native-ssh -- -D warnings
+      # --all-targets: the native-ssh SFTP fixture lives in the test module, so
+      # a dependency API change breaks it without touching the lib build.
+      - run: cargo clippy --features native-ssh --all-targets -- -D warnings
 
   comment-budget:
     name: Comment Budget
