@@ -25,9 +25,10 @@ on:
       - ".github/workflows/skill-tests.yml"
       - ".github/scripts/run-skill-tests.sh"
 
-# A newer commit supersedes an older PR skill run; keep main-branch evidence.
+# Share a group only for runs of the same PR within this workflow.
+# Give non-PR runs separate groups so pending CI evidence is kept.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
