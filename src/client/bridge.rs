@@ -713,6 +713,29 @@ impl VirtuosoClient {
         }
     }
 
+    pub(crate) fn daemon_status(
+        &self,
+    ) -> std::io::Result<Option<crate::channel_state::DaemonStatus>> {
+        use std::net::{Shutdown, ToSocketAddrs};
+        let address = (self.host.as_str(), self.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| std::io::Error::other("no daemon address"))?;
+        let limit = std::time::Duration::from_millis(350);
+        let mut stream = TcpStream::connect_timeout(&address, limit)?;
+        stream.set_read_timeout(Some(limit))?;
+        stream.set_write_timeout(Some(limit))?;
+        stream.write_all(crate::channel_state::STATUS_REQUEST)?;
+        stream.shutdown(Shutdown::Write)?;
+        let mut bytes = Vec::new();
+        stream.take(2048).read_to_end(&mut bytes)?;
+        Ok(
+            serde_json::from_slice::<crate::channel_state::DaemonStatus>(&bytes)
+                .ok()
+                .filter(|status| status.protocol == 1),
+        )
+    }
+
     /// Probe the daemon with a short SKILL expression. Returns true if the
     /// daemon answered (STX) AND the response was non-nil. Used to detect
     /// "port-open-but-daemon-stuck" states that the plain TCP liveness check

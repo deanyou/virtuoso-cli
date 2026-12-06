@@ -762,16 +762,6 @@ impl SSHRunner {
         }
     }
 
-    pub fn detect_python(&self) -> Result<Option<String>> {
-        for py in &["python3", "python", "python2.7"] {
-            let result = self.run_command(&format!("which {py} 2>/dev/null"), None)?;
-            if result.success && !result.stdout.trim().is_empty() {
-                return Ok(Some(py.to_string()));
-            }
-        }
-        Ok(None)
-    }
-
     pub fn detect_arch(&self) -> Result<String> {
         let result = self.run_command("uname -m", None)?;
         if result.success {

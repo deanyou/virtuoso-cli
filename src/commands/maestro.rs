@@ -141,12 +141,29 @@ pub(crate) fn check_session_mode(mode: &str) -> Result<()> {
     Ok(())
 }
 
+pub const DEFAULT_OPEN_TIMEOUT_SECS: u64 = 120;
+
 pub fn open(lib: &str, cell: &str, view: &str, mode: &str) -> Result<Value> {
+    open_with_timeout(lib, cell, view, mode, DEFAULT_OPEN_TIMEOUT_SECS)
+}
+
+pub fn open_with_timeout(
+    lib: &str,
+    cell: &str,
+    view: &str,
+    mode: &str,
+    timeout: u64,
+) -> Result<Value> {
+    if timeout == 0 {
+        return Err(VirtuosoError::Config(
+            "Maestro open timeout must be positive".into(),
+        ));
+    }
     check_session_mode(mode)?;
     let client = VirtuosoClient::from_env()?;
     let skill = client.maestro.open_session(lib, cell, view, mode);
     let r = client
-        .execute_skill(&skill, None)?
+        .execute_skill(&skill, Some(timeout))?
         .ok_or_exec("open session")?;
     Ok(json!({
         "status": "success",

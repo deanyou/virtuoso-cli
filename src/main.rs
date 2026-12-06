@@ -1151,6 +1151,8 @@ enum MaestroCmd {
         /// that does not exist yet.
         #[arg(long, default_value = "r")]
         mode: String,
+        #[arg(long, default_value_t = commands::maestro::DEFAULT_OPEN_TIMEOUT_SECS, help = "Evaluation deadline for this open only, in seconds", value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: u64,
     },
 
     /// Switch an open Maestro session between read-only and editable
@@ -2552,7 +2554,14 @@ fn dispatch_maestro(cmd: MaestroCmd) -> error::Result<serde_json::Value> {
             cell,
             view,
             mode,
-        } => commands::maestro::open(&lib, &cell, &view, &mode),
+            timeout,
+        } => {
+            if timeout == commands::maestro::DEFAULT_OPEN_TIMEOUT_SECS {
+                commands::maestro::open(&lib, &cell, &view, &mode)
+            } else {
+                commands::maestro::open_with_timeout(&lib, &cell, &view, &mode, timeout)
+            }
+        }
         MaestroCmd::SetMode { session, mode } => commands::maestro::set_mode(&session, &mode),
         MaestroCmd::Close { session } => commands::maestro::close(&session),
         MaestroCmd::ListSessions => commands::maestro::list_sessions(),
