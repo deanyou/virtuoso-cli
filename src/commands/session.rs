@@ -66,6 +66,7 @@ struct ProbeOutcome {
     /// `Some(true|false)` when the liveness probe ran; `None` when the
     /// probe never ran (unknown — not "false").
     daemon_responsive: Option<bool>,
+    channel_status: &'static str,
     /// Live daemon version when the probe produced one; cached otherwise.
     daemon_version: Option<String>,
     /// Warning about a failed version probe.
@@ -437,7 +438,7 @@ pub fn list(ctx: &CommandContext, format: OutputFormat) -> Result<Value> {
         sessions.iter().filter(|s| s.is_alive()).collect()
     };
 
-    let tunnel_state = if has_target {
+    let tunnel_state = if has_target || cfg.is_remote() {
         TunnelState::load_with_profile(cfg.profile.as_deref())
             .ok()
             .flatten()
@@ -448,9 +449,19 @@ pub fn list(ctx: &CommandContext, format: OutputFormat) -> Result<Value> {
     let session_entries: Vec<Value> = displayed
         .iter()
         .map(|s| {
+            let probe_result = resolve_probe_endpoint_with_state(ctx, s, tunnel_state.as_ref());
+            let channel_status = match &probe_result {
+                Ok(ProbeEndpoint::Local { port } | ProbeEndpoint::RemoteTunnel { port }) => {
+                    VirtuosoClient::new("127.0.0.1", *port, cfg.timeout)
+                        .daemon_status()
+                        .ok()
+                        .flatten()
+                        .map_or("unknown", |status| status.channel_status())
+                }
+                Err(_) => "unknown",
+            };
             if has_target {
                 let endpoint_match = compute_endpoint_match(ctx, s);
-                let probe_result = resolve_probe_endpoint_with_state(ctx, s, tunnel_state.as_ref());
                 let (tunnel_verified, probe_status) = match probe_result {
                     Ok(ProbeEndpoint::Local { .. }) => (false, "reachable"),
                     Ok(ProbeEndpoint::RemoteTunnel { .. }) => (true, "reachable"),
@@ -472,6 +483,7 @@ pub fn list(ctx: &CommandContext, format: OutputFormat) -> Result<Value> {
                     "endpoint_match": endpoint_match,
                     "tunnel_verified": tunnel_verified,
                     "probe_status": probe_status,
+                    "channel_status": channel_status,
                 })
             } else {
                 json!({
@@ -481,6 +493,7 @@ pub fn list(ctx: &CommandContext, format: OutputFormat) -> Result<Value> {
                     "host": s.host,
                     "user": s.user,
                     "created": s.created,
+                    "channel_status": channel_status,
                 })
             }
         })
@@ -511,31 +524,37 @@ pub fn list(ctx: &CommandContext, format: OutputFormat) -> Result<Value> {
 
     if has_target {
         println!(
-            "{:<20} {:>6}  {:<14}  {:<10}  {:<12}  CREATED",
-            "SESSION ID", "PORT", "HOST", "ENDPOINT", "PROBE"
+            "{:<20} {:>6}  {:<14}  {:<10}  {:<12}  {:<8}  CREATED",
+            "SESSION ID", "PORT", "HOST", "ENDPOINT", "PROBE", "CHANNEL"
         );
         println!("{}", "-".repeat(90));
         for entry in &session_entries {
             println!(
-                "{:<20} {:>6}  {:<14}  {:<10}  {:<12}  {}",
+                "{:<20} {:>6}  {:<14}  {:<10}  {:<12}  {:<8}  {}",
                 entry["id"].as_str().unwrap_or(""),
                 entry["port"].as_u64().unwrap_or(0),
                 entry["host"].as_str().unwrap_or(""),
                 entry["endpoint_match"].as_str().unwrap_or(""),
                 entry["probe_status"].as_str().unwrap_or(""),
+                entry["channel_status"].as_str().unwrap_or("unknown"),
                 entry["created"].as_str().unwrap_or(""),
             );
         }
     } else {
         println!(
-            "{:<20} {:>6}  {:>7}  {:<12}  CREATED",
-            "SESSION ID", "PORT", "PID", "HOST"
+            "{:<20} {:>6}  {:>7}  {:<12}  {:<8}  CREATED",
+            "SESSION ID", "PORT", "PID", "HOST", "CHANNEL"
         );
         println!("{}", "-".repeat(72));
-        for s in &displayed {
+        for (s, entry) in displayed.iter().zip(&session_entries) {
             println!(
-                "{:<20} {:>6}  {:>7}  {:<12}  {}",
-                s.id, s.port, s.pid, s.host, s.created
+                "{:<20} {:>6}  {:>7}  {:<12}  {:<8}  {}",
+                s.id,
+                s.port,
+                s.pid,
+                s.host,
+                entry["channel_status"].as_str().unwrap_or("unknown"),
+                s.created
             );
         }
     }
@@ -804,12 +823,40 @@ pub fn show(ctx: &CommandContext, id: &str, _format: OutputFormat) -> Result<Val
 
             let client = VirtuosoClient::new("127.0.0.1", port, ctx.config().timeout);
 
-            let alive = client.daemon_alive();
-            if !alive {
+            let daemon_status = client.daemon_status();
+            if let Ok(Some(status)) = daemon_status {
+                let channel_status = status.channel_status();
+                ProbeOutcome {
+                    daemon_user: status.user,
+                    daemon_user_warning: None,
+                    daemon_responsive: Some(!status.hung),
+                    channel_status,
+                    daemon_version_warning: check_version_skew(&status.version),
+                    daemon_version: Some(status.version),
+                    skipped: false,
+                    skip_reason: None,
+                    source: Some(source),
+                    port: Some(port),
+                }
+            } else if daemon_status.is_err() {
+                ProbeOutcome {
+                    daemon_user: s.daemon_user.clone(),
+                    daemon_user_warning: None,
+                    daemon_responsive: None,
+                    channel_status: "unknown",
+                    daemon_version: s.daemon_version.clone(),
+                    daemon_version_warning: None,
+                    skipped: true,
+                    skip_reason: Some("daemon_status_unavailable"),
+                    source: Some(source),
+                    port: Some(port),
+                }
+            } else if !client.daemon_alive() {
                 ProbeOutcome {
                     daemon_user: s.daemon_user.clone(),
                     daemon_user_warning: None,
                     daemon_responsive: Some(false),
+                    channel_status: "unknown",
                     daemon_version: s.daemon_version.clone(),
                     daemon_version_warning: None,
                     skipped: true,
@@ -835,6 +882,7 @@ pub fn show(ctx: &CommandContext, id: &str, _format: OutputFormat) -> Result<Val
                     daemon_user: user,
                     daemon_user_warning: user_warn,
                     daemon_responsive: Some(true),
+                    channel_status: "unknown",
                     daemon_version: ver,
                     daemon_version_warning: ver_warn,
                     skipped: false,
@@ -848,6 +896,7 @@ pub fn show(ctx: &CommandContext, id: &str, _format: OutputFormat) -> Result<Val
             daemon_user: s.daemon_user.clone(),
             daemon_user_warning: None,
             daemon_responsive: None,
+            channel_status: "unknown",
             daemon_version: s.daemon_version.clone(),
             daemon_version_warning: None,
             skipped: true,
@@ -938,6 +987,11 @@ pub fn show(ctx: &CommandContext, id: &str, _format: OutputFormat) -> Result<Val
             "skip_reason": probe.skip_reason,
             "source": probe.source,
             "port": probe.port,
+            "channel_status": probe.channel_status,
+            "tcp_reachable": probe.port.is_some().then_some(true).or(match probe.skip_reason {
+                Some("forward_port_unreachable" | "local_port_unreachable") => Some(false),
+                _ => None,
+            }),
         },
         "warnings": {
             "daemon_user": probe.daemon_user_warning,

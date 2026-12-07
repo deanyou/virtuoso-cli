@@ -883,6 +883,12 @@ pub fn standard_schema() -> RpcSchema {
                         .into(),
                     required: false,
                 },
+                Param {
+                    name: "timeout".into(),
+                    ptype: "integer".into(),
+                    description: "Evaluation deadline for this open only, in seconds (default 120)".into(),
+                    required: false,
+                },
             ],
             returns: "session handle string".into(),
         },

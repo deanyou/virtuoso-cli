@@ -194,6 +194,7 @@ pub fn maestro_tools() -> Vec<McpTool> {
                     "lib": { "type": "string", "description": "Library name" },
                     "cell": { "type": "string", "description": "Cell name" },
                     "view": { "type": "string", "description": "View name", "default": "maestro" },
+                    "timeout": { "type": "integer", "minimum": 1, "description": "Evaluation deadline for this open only, in seconds", "default": crate::commands::maestro::DEFAULT_OPEN_TIMEOUT_SECS },
                 },
                 "required": ["lib", "cell"]
             }),
