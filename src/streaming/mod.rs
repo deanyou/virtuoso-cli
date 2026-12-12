@@ -1,6 +1,7 @@
 //! Streaming job events — progress updates for long-running simulations.
 //!
 //! Events are emitted via `JobEventSink` implementations as jobs progress.
+pub(crate) mod tail;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

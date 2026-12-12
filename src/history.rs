@@ -72,31 +72,25 @@ pub fn append_cmd(args: &[String], session: Option<&str>, exit_code: i32) {
     }
 }
 
-fn tail<T>(mut v: Vec<T>, limit: usize) -> Vec<T> {
-    if limit > 0 && v.len() > limit {
-        v.drain(..v.len() - limit);
-    }
-    v
+fn recent<T>(path: PathBuf, limit: usize, select: impl FnMut(&str) -> Option<T>) -> Vec<T> {
+    let count = if limit == 0 { usize::MAX } else { limit };
+    std::fs::File::open(path)
+        .and_then(|file| crate::streaming::tail::matching(file, count, select))
+        .unwrap_or_default()
 }
 
 pub fn load_skill(session_id: &str, limit: usize) -> Vec<SkillEntry> {
     let path = history_dir().join(format!("{session_id}.jsonl"));
-    let entries: Vec<SkillEntry> = std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    tail(entries, limit)
+    recent(path, limit, |line| serde_json::from_str(line).ok())
 }
 
 pub fn load_cmd(session_filter: Option<&str>, limit: usize) -> Vec<CmdEntry> {
     let _guard = cmd_lock();
     let path = history_dir().join("cmd.jsonl");
-    let entries: Vec<CmdEntry> = std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .filter(|e: &CmdEntry| session_filter.is_none_or(|id| e.session.as_deref() == Some(id)))
-        .collect();
-    tail(entries, limit)
+    recent(path, limit, |line| {
+        let entry: CmdEntry = serde_json::from_str(line).ok()?;
+        session_filter
+            .is_none_or(|id| entry.session.as_deref() == Some(id))
+            .then_some(entry)
+    })
 }
