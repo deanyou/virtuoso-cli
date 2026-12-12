@@ -506,12 +506,62 @@ impl SchematicOps {
     /// through `error("%s" msg)`. Passing it directly, as this used to, would
     /// let a `%` in a parameter name or GUI label garble the message.
     pub fn set_instance_param(&self, inst_name: &str, param: &str, value: &str) -> String {
+        self.param_expression(inst_name, param, value, false)
+    }
+
+    // Keep the freshly created object in scope only for its own parameters.
+    pub(crate) fn bind_created(
+        &self,
+        create: &str,
+        inst_name: &str,
+        params: &std::collections::HashMap<String, String>,
+    ) -> String {
+        let name = escape_skill_string(inst_name);
+        let mut body = format!(
+            r#"let((rbCreated)
+rbCreated = {create}
+unless(rbCreated && rbCreated~>name == "{name}" error("Failed to create instance %s" "{name}"))
+"#
+        );
+        for (key, value) in params {
+            body.push_str(&self.param_expression(inst_name, key, value, true));
+            body.push('\n');
+        }
+        body.push_str("t)");
+        body
+    }
+
+    pub(crate) fn connection_script(assignments: &[(String, String, String)]) -> String {
+        if assignments.is_empty() {
+            return "t".into();
+        }
+        // Match car(setof(...)) even if a view contains duplicate names.
+        let mut body = String::from("let((cv rbIndex)\ncv = RB_SCH_CV\nrbIndex = makeTable('rbIndex nil)\nforeach(i cv~>instances unless(rbIndex[i~>name] rbIndex[i~>name] = i))\n");
+        for (inst, term, net) in assignments {
+            let (inst, term, net) = (
+                escape_skill_string(inst),
+                escape_skill_string(term),
+                escape_skill_string(net),
+            );
+            body.push_str(&format!(r#"unless(RB_connectTerminal(cv "{inst}" "{term}" "{net}" rbIndex) error("Cannot connect %s.%s" "{inst}" "{term}"))
+"#));
+        }
+        body.push_str("t)");
+        body
+    }
+
+    fn param_expression(&self, inst_name: &str, param: &str, value: &str, created: bool) -> String {
         let inst_name = escape_skill_string(inst_name);
+        let lookup = if created {
+            "rbCreated".to_owned()
+        } else {
+            format!(r#"car(setof(i cv~>instances i~>name == "{inst_name}"))"#)
+        };
         let param = escape_skill_string(param);
         let value = escape_skill_string(value);
         let guard = cv_guard();
         format!(
-            r#"let((cv inst cdf names q n k out sep b4 b3 b2 b1 all nm pr lnm lpr msg) cv = {EDIT_CV} {guard} inst = car(setof(i cv~>instances i~>name == "{inst_name}")) when(!inst error("instance %s not found in this cellview" "{inst_name}")) cdf = cdfGetInstCDF(inst) names = if(cdf cdf~>parameters~>name nil) if(!names || member("{param}" names) then dbReplaceProp(inst "{param}" "string" "{value}") sprintf(nil "{{\"status\":\"ok\",\"param\":\"{param}\",\"validated\":%s}}" if(names "true" "false")) else q = lowerCase("{param}") n = 0 foreach(p cdf~>parameters n = n + 1 nm = p~>name nm = if(stringp(nm) nm sprintf(nil "%s" nm)) pr = p~>prompt pr = if(pr && stringp(pr) pr "") lnm = lowerCase(nm) lpr = lowerCase(pr) cond((strcmp(lnm q) == 0 b4 = cons(nm b4)) ((index(lnm q) || index(q lnm)) b3 = cons(nm b3)) ((nequal(lpr "") && index(lpr q)) b2 = cons(sprintf(nil "%s (%s)" nm pr) b2)) (t b1 = cons(nm b1)))) all = append(reverse(b4) append(reverse(b3) append(reverse(b2) reverse(b1)))) out = "" sep = "" k = 0 foreach(nm all when(k < 10 out = strcat(out sep nm) sep = ", ") k = k + 1) msg = sprintf(nil "unknown CDF parameter '%s' for instance %s — %d defined, closest first: %s. A name in parentheses is that parameter's GUI label; call schematic.list_cdf_params for the full table." "{param}" "{inst_name}" n out) error("%s" msg)))"#
+            r#"let((cv inst cdf names q n k out sep b4 b3 b2 b1 all nm pr lnm lpr msg) cv = {EDIT_CV} {guard} inst = {lookup} when(!inst error("instance %s not found in this cellview" "{inst_name}")) cdf = cdfGetInstCDF(inst) names = if(cdf cdf~>parameters~>name nil) if(!names || member("{param}" names) then dbReplaceProp(inst "{param}" "string" "{value}") sprintf(nil "{{\"status\":\"ok\",\"param\":\"{param}\",\"validated\":%s}}" if(names "true" "false")) else q = lowerCase("{param}") n = 0 foreach(p cdf~>parameters n = n + 1 nm = p~>name nm = if(stringp(nm) nm sprintf(nil "%s" nm)) pr = p~>prompt pr = if(pr && stringp(pr) pr "") lnm = lowerCase(nm) lpr = lowerCase(pr) cond((strcmp(lnm q) == 0 b4 = cons(nm b4)) ((index(lnm q) || index(q lnm)) b3 = cons(nm b3)) ((nequal(lpr "") && index(lpr q)) b2 = cons(sprintf(nil "%s (%s)" nm pr) b2)) (t b1 = cons(nm b1)))) all = append(reverse(b4) append(reverse(b3) append(reverse(b2) reverse(b1)))) out = "" sep = "" k = 0 foreach(nm all when(k < 10 out = strcat(out sep nm) sep = ", ") k = k + 1) msg = sprintf(nil "unknown CDF parameter '%s' for instance %s — %d defined, closest first: %s. A name in parentheses is that parameter's GUI label; call schematic.list_cdf_params for the full table." "{param}" "{inst_name}" n out) error("%s" msg)))"#
         )
     }
 

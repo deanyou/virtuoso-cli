@@ -10,9 +10,12 @@
 ; Creates a short wire path at the terminal pin position and labels it
 ; with the net name. Terminals sharing the same label are connected.
 
-procedure(RB_connectTerminal(cv instName termName netName)
+procedure(RB_connectTerminal(cv instName termName netName @optional instIndex)
   let((inst term pinFig pinBox center wire net labelId stubEnd)
-    inst = car(setof(i cv~>instances strcmp(i~>name instName)==0))
+    inst = if(instIndex
+      then instIndex[instName]
+      else car(setof(i cv~>instances strcmp(i~>name instName)==0))
+    )
     unless(inst
       printf("  [ERROR] Instance %s not found\n" instName)
       return(nil))
