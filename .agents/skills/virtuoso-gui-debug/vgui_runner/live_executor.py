@@ -22,8 +22,10 @@ import time
 import uuid
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
+from .cellview_counts import verify_counts
+from .verifier_result import VerifierResult
 from .engine import Executor
 from .model import Operation, Scenario, Step
 
@@ -176,6 +178,7 @@ class LiveExecutor(Executor):
         # Run state — only set after precheck validates identity.
         self._lock: Optional[_DisplayLock] = None
         self.window_id: Optional[str] = None
+        self._cellview = None
         self._baseline_taken = False
         self._scenario_display: Optional[str] = None
         self._scenario_pid: int = 0
@@ -246,6 +249,8 @@ class LiveExecutor(Executor):
 
     def precheck(self, scenario: Scenario) -> Optional[Dict[str, Any]]:
         try:
+            if scenario.session_id != self._session_id:
+                return {"error": "scenario session mismatch"}
             # 1. session list: must exist, port must match, PID must be positive
             data = self._run_json(
                 self._vcli_argv("session", "list"), _TIMEOUT_PRECHECK
@@ -341,6 +346,7 @@ class LiveExecutor(Executor):
                 except LockHeldError as exc:
                     return {"error": f"lock conflict: {exc}"}
                 self._lock = lock
+                self._cellview = scenario.cellview
                 return None
 
             # Slow path: full display scan, PID binding, multi-window
@@ -428,6 +434,7 @@ class LiveExecutor(Executor):
             except LockHeldError as exc:
                 return {"error": f"lock conflict: {exc}"}
             self._lock = lock
+            self._cellview = scenario.cellview
             return None
         except Exception as exc:  # noqa: BLE001 — fail closed with structured error
             return _sanitize_error({"error": str(exc)})
@@ -482,14 +489,19 @@ class LiveExecutor(Executor):
         except Exception as exc:  # noqa: BLE001
             return _sanitize_error({"error": str(exc)}, step)
 
-    def verify(self, step: Step, attempt: int) -> Optional[Dict[str, Any]]:
+    def verify(self, step: Step, attempt: int) -> Union[VerifierResult, Dict[str, Any], None]:
         if self.window_id is None or self._lock is None:
             return {"error": "verify requires a successful precheck"}
         predicate = step.verifier.get("predicate", "")
         expected = step.verifier.get("expected")
         try:
-            # Both supported predicates are window-visibility checks resolved
-            # via the vcli list-windows-x11 query (database-first path).
+            if predicate == "cellview_counts":
+                def query(expr):
+                    return self._run_json(
+                        self._vcli_argv_with_session("skill", "exec", "--readonly", expr),
+                        min(step.timeout_seconds, _TIMEOUT_ACTION),
+                    )
+                return verify_counts(step, attempt, self._cellview, query)
             if predicate == "window_exists":
                 windows_data = self._run_json(
                     self._vcli_argv(
@@ -993,34 +1005,52 @@ class LiveExecutor(Executor):
         # assignments; complex expressions may need longer (use step timeout).
         _time.sleep(1.5)
 
+    def _observed_visibility(self, data: Dict[str, Any]) -> Optional[bool]:
+        windows = data.get("windows")
+        if (data.get("status", "success") != "success" or data.get("error")
+                or data.get("display") != self._scenario_display
+                or not isinstance(windows, list) or data.get("count", len(windows)) != len(windows)):
+            return None
+        found = False
+        visible = False
+        for window in windows:
+            if not isinstance(window, dict):
+                return None
+            wid = window.get("dismiss_id") or window.get("window_id")
+            if not isinstance(wid, str) or not wid:
+                return None
+            if wid == self.window_id:
+                if (found or window.get("pid") not in (self._scenario_pid, None, 0)
+                        or (window.get("display") or data["display"]) != self._scenario_display
+                        or not isinstance(window.get("visible"), bool)):
+                    return None
+                found = True
+                visible = window["visible"]
+        return visible
+
     def _wait_for_window(self, step: Step) -> Optional[Dict[str, Any]]:
         # Condition polling, not a fixed sleep: poll window visibility until
         # the requested state or the step timeout.
         state = step.arguments.get("state", "visible")
         deadline = time.monotonic() + step.timeout_seconds
-        while time.monotonic() < deadline:
+        delay = 0.05
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                windows_data = self._run_json(
-                    self._vcli_argv(
-                        "window",
-                        "list-windows-x11",
-                        "--display",
-                        self._scenario_display or ":0",
-                    ),
-                    _TIMEOUT_PRECHECK,
+                data = self._run_json(
+                    self._vcli_argv("window", "list-windows-x11", "--display",
+                                    self._scenario_display or ":0"),
+                    min(_TIMEOUT_PRECHECK, remaining),
                 )
-            except Exception:  # noqa: BLE001 — transient poll failure
-                time.sleep(0.5)
-                continue
-            windows = windows_data.get("windows", [])
-            visible = any(
-                (w.get("dismiss_id") or w.get("window_id")) == self.window_id
-                and w.get("visible", False)
-                for w in windows
-            )
-            if (state == "visible") == visible:
+            except Exception:
+                data = {}
+            visible = self._observed_visibility(data)
+            if visible is (state == "visible") and time.monotonic() < deadline:
                 return None
-            time.sleep(0.5)
+            time.sleep(max(0, min(delay, deadline - time.monotonic())))
+            delay = min(0.5, delay * 2)
         return {"error": f"window did not become {state} within {step.timeout_seconds}s"}
 
     def _dismiss_dialog(self, step: Step) -> Optional[Dict[str, Any]]:
