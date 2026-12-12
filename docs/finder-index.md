@@ -35,3 +35,16 @@ equality across 30 alternating pairs per query and reports medians and p95
 including CLI startup. First-call times are single observations and depend on
 filesystem cache state. Use production documentation on the target workstation
 to estimate real savings.
+
+To isolate index reuse on Unix, pass just one release binary.
+
+```sh
+python3 scripts/bench_finder.py target/release/vcli
+```
+
+Both modes use independent cache roots. With one binary, the first column
+includes rebuilding and writing the index on every call. The second reuses
+the index created during setup. The script checks index creation and verifies
+that the warm file retains its identity and modification time. It removes
+the first index outside the timer. This measures reuse versus rebuilding,
+not speedup over an older release. OS filesystem caches remain warm.

@@ -1,16 +1,16 @@
-"""Compare two release binaries on synthetic Finder records in an isolated home."""
+"""Compare Finder index states or two release binaries on synthetic Finder records in an isolated home."""
+import argparse
 import json
 import math
 import os
 from pathlib import Path
 import statistics
 import subprocess
-import sys
 import tempfile
 import time
 
 
-def measure(base, candidate, runs=30):
+def measure(base, candidate=None, runs=30):
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)
         doc = home / "doc"
@@ -22,14 +22,27 @@ def measure(base, candidate, runs=30):
                     print(f'("{name}" "({name} cellView @optional name)" '
                           f'"Synthetic description for {name} with additional text to parse.")', file=out)
         env = dict(PATH=os.environ["PATH"], HOME=tmp, VB_HOME=tmp,
-                   VB_CACHE_DIR=str(home / "cache"), VB_SKILL_FINDER_DIR=str(doc))
-        binaries = [base, candidate]
+                   VB_SKILL_FINDER_DIR=str(doc))
+        rebuild = candidate is None
+        binaries = [base, candidate or base]
+        print("columns:", "rebuild, warm" if rebuild else "baseline, candidate")
+        caches = [home / "cache0", home / "cache1"]
+        indexes = [p / "virtuoso_bridge" / "finder-index-v1" for p in caches]
 
         def run(idx, args):
+            if rebuild and idx == 0:
+                for index in indexes[0].glob("*"):
+                    index.unlink()
+            settings = dict(env, VB_CACHE_DIR=str(caches[idx]))
             start = time.perf_counter_ns()
             result = subprocess.check_output([binaries[idx], "skill", *args],
-                                             env=env, timeout=30)
-            return result, (time.perf_counter_ns() - start) / 1e6
+                                             env=settings, timeout=30)
+            elapsed = (time.perf_counter_ns() - start) / 1e6
+            if rebuild:
+                files = list(indexes[idx].glob("*"))
+                if len(files) != 1 or not files[0].is_file():
+                    raise RuntimeError("expected one Finder index for each cache")
+            return result, elapsed
 
         cold = []
         args = ["info", "dbSample42021"]
@@ -39,6 +52,9 @@ def measure(base, candidate, runs=30):
                 raise ValueError("bad fixture")
             cold.append(elapsed)
         print("first query ms", cold)
+        if rebuild:
+            warm = next(indexes[1].iterdir())
+            original = warm.stat()
         for label, args in [
             ("info", args),
             ("exact", ["find", "dbSample42021", "--mode", "exact"]),
@@ -53,9 +69,17 @@ def measure(base, candidate, runs=30):
                     results.append(out)
                 if results[0] != results[1]:
                     raise ValueError(f"{label} output differs")
+            if rebuild:
+                current = warm.stat()
+                if not os.path.samestat(current, original) or current.st_mtime_ns != original.st_mtime_ns:
+                    raise RuntimeError("warm index was replaced or modified")
             print(label, "median ms", [statistics.median(t) for t in times],
                   "p95 ms", [sorted(t)[math.ceil(runs * .95) - 1] for t in times])
 
 
 if __name__ == "__main__":
-    measure(*sys.argv[1:3])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("base", help="release binary (alone for Unix rebuild vs warm)")
+    parser.add_argument("candidate", nargs="?", help="second binary for revision comparison")
+    options = parser.parse_args()
+    measure(options.base, options.candidate)
