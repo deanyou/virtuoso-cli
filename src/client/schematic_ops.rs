@@ -517,18 +517,17 @@ impl SchematicOps {
         params: &std::collections::HashMap<String, String>,
     ) -> String {
         let name = escape_skill_string(inst_name);
-        let mut body = format!(
+        let mut writes = String::new();
+        for (key, value) in params {
+            writes.push_str(&self.param_expression(inst_name, key, value, true));
+            writes.push('\n');
+        }
+        format!(
             r#"let((rbCreated)
 rbCreated = {create}
 unless(rbCreated && rbCreated~>name == "{name}" error("Failed to create instance %s" "{name}"))
-"#
-        );
-        for (key, value) in params {
-            body.push_str(&self.param_expression(inst_name, key, value, true));
-            body.push('\n');
-        }
-        body.push_str("t)");
-        body
+{writes}t)"#
+        )
     }
 
     pub(crate) fn connection_script(assignments: &[(String, String, String)]) -> String {
@@ -536,7 +535,7 @@ unless(rbCreated && rbCreated~>name == "{name}" error("Failed to create instance
             return "t".into();
         }
         // Match car(setof(...)) even if a view contains duplicate names.
-        let mut body = String::from("let((cv rbIndex)\ncv = RB_SCH_CV\nrbIndex = makeTable('rbIndex nil)\nforeach(i cv~>instances unless(rbIndex[i~>name] rbIndex[i~>name] = i))\n");
+        let mut body = String::new();
         for (inst, term, net) in assignments {
             let (inst, term, net) = (
                 escape_skill_string(inst),
@@ -546,8 +545,13 @@ unless(rbCreated && rbCreated~>name == "{name}" error("Failed to create instance
             body.push_str(&format!(r#"unless(RB_connectTerminal(cv "{inst}" "{term}" "{net}" rbIndex) error("Cannot connect %s.%s" "{inst}" "{term}"))
 "#));
         }
-        body.push_str("t)");
-        body
+        format!(
+            r#"let((cv rbIndex)
+cv = RB_SCH_CV
+rbIndex = makeTable('rbIndex nil)
+foreach(i cv~>instances unless(rbIndex[i~>name] rbIndex[i~>name] = i))
+{body}t)"#
+        )
     }
 
     fn param_expression(&self, inst_name: &str, param: &str, value: &str, created: bool) -> String {
