@@ -1,6 +1,8 @@
 set -eu
 wid=$1
 pid=$2
+start=$(date +%s)
+deadline=$((start + $4))
 identity() {
     owner=$(xdotool getwindowpid "$wid") || exit 10
     [ "$owner" = "$pid" ] || exit 11
@@ -9,6 +11,8 @@ active() {
     identity
     current=$(xdotool getactivewindow) || exit 12
     [ "$current" = "$wid" ] || exit 13
+    now=$(date +%s)
+    [ "$now" -ge "$start" ] && [ "$now" -lt "$deadline" ] || exit 16
 }
 identity
 xdotool windowactivate "$wid"

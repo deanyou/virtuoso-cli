@@ -15,7 +15,7 @@ case "$1" in
  getwindowpid) echo 123;;
  getactivewindow) if [ "$FAIL" = focus ] && [ -e "$HOME/typed" ]; then echo 43; else echo 42; fi;;
  getwindowgeometry) printf 'WIDTH=640\nHEIGHT=480\n';;
- type) touch "$HOME/typed";;
+ type) touch "$HOME/typed"; if [ "$FAIL" = slow ]; then sleep 2; fi;;
 esac
 "#,
     )
@@ -29,6 +29,7 @@ esac
         "key",
         "type",
         "focus",
+        "slow",
         "pid",
         "",
     ] {
@@ -49,6 +50,8 @@ esac
                 if fail == "pid" { "124" } else { "123" },
                 "--window-id",
                 "0x2a",
+                "--timeout",
+                if fail == "slow" { "2" } else { "15" },
                 "--display",
                 ":0",
                 "--text",
@@ -58,6 +61,9 @@ esac
             ])
             .output()
             .unwrap();
+        if fail == "slow" {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+        }
         let log = fs::read_to_string(root.join("events")).unwrap();
         assert!(!log.is_empty(), "{fail}: {out:?}");
         assert_eq!(

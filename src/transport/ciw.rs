@@ -40,7 +40,7 @@ pub(crate) fn submit(
         ));
     }
     let command = format!(
-        "env DISPLAY={} sh -c {} ciw {wid} {pid} {}",
+        "env DISPLAY={} sh -c {} ciw {wid} {pid} {} {timeout}",
         shell_quote(display),
         shell_quote(include_str!("ciw.sh")),
         shell_quote(text)
