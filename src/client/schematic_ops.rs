@@ -509,7 +509,6 @@ impl SchematicOps {
         self.param_expression(inst_name, param, value, false)
     }
 
-    // Keep the freshly created object in scope only for its own parameters.
     pub(crate) fn bind_created(
         &self,
         create: &str,
@@ -534,7 +533,6 @@ unless(rbCreated && rbCreated~>name == "{name}" error("Failed to create instance
         if assignments.is_empty() {
             return "t".into();
         }
-        // Match car(setof(...)) even if a view contains duplicate names.
         let mut body = String::new();
         for (inst, term, net) in assignments {
             let (inst, term, net) = (
