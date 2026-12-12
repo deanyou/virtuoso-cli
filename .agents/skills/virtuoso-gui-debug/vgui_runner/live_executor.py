@@ -141,6 +141,7 @@ class LiveExecutor(Executor):
         output_dir: Path,
         window_id: Optional[str] = None,
         use_direct: bool = True,
+        batch_ciw: bool = False,
     ):
         if not session_id:
             raise ValueError("live executor requires an explicit --session")
@@ -171,6 +172,7 @@ class LiveExecutor(Executor):
         # --direct skips helper upload, env resolution, and list-windows scan.
         # ~5x faster (260ms vs 1350ms per action). Default True for performance.
         self._use_direct = use_direct
+        self._batch_ciw = batch_ciw
         # Coordinate cache: hiGetFieldInfo results keyed by "form:field".
         self._coord_cache: Dict[str, Dict[str, Any]] = {}
         # Run state — only set after precheck validates identity.
@@ -609,7 +611,9 @@ class LiveExecutor(Executor):
                     self._vcli_argv_with_session("skill", "exec", expression),
                     _TIMEOUT_ACTION,
                 )
-                actual = data.get("output", "")
+                if data.get("status") != "success" or data.get("errors") or "output" not in data:
+                    return {"error": "ciw_eval: no successful Bridge response"}
+                actual = data["output"]
                 if "equals" in expected:
                     if str(actual) != str(expected["equals"]):
                         return {
@@ -863,6 +867,27 @@ class LiveExecutor(Executor):
             text = args.get("text", "")
             delay_ms = args.get("delay_ms", 10)
             clear_first = args.get("clear_first", True)
+            if self._batch_ciw:
+                if (not self._use_direct or clear_first is not True or delay_ms != 10
+                        or not self.window_id or self._scenario_pid <= 0 or not self._scenario_display):
+                    raise RuntimeError("batch CIW requires direct mode, PID, clear_first and 10 ms delay")
+                argv = self._vcli_argv(
+                    "window", "action-x11", "--operation", "ciw-submit", "--direct",
+                    "--window-id", self.window_id, "--pid", str(self._scenario_pid),
+                    "--display", self._scenario_display, "--timeout", str(step.timeout_seconds),
+                    "--text", text,
+                )
+                try:
+                    receipt = self._run_json(argv, step.timeout_seconds)
+                except Exception:
+                    raise RuntimeError("CIW submission unconfirmed; do not replay") from None
+                if (receipt.get("status") != "success" or receipt.get("submitted") is not True
+                        or receipt.get("window_id") != self.window_id
+                        or receipt.get("pid") != self._scenario_pid
+                        or receipt.get("operation") != "ciw-submit"):
+                    raise RuntimeError("invalid CIW receipt; do not replay")
+                time.sleep(1.5)
+                return
             self._ciw_input(text, delay_ms=delay_ms, clear_first=clear_first)
             return
         op = _ACTION_OPERATIONS[step.operation]

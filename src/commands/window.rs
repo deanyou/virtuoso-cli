@@ -826,6 +826,26 @@ pub fn action_x11(
 ) -> Result<Value> {
     use crate::transport::x11;
 
+    if operation == "ciw-submit" {
+        if !direct
+            || x.is_some()
+            || y.is_some()
+            || button.is_some()
+            || output_dir.is_some()
+            || explicit_display.is_some()
+        {
+            return Err(VirtuosoError::Config("ciw-submit requires --direct and accepts no coordinate, output or display overrides".into()));
+        }
+        let transport = x11::transport_for_config(ctx.config())?;
+        return crate::transport::ciw::submit(
+            transport.as_ref(),
+            window_id,
+            pid,
+            display,
+            text,
+            timeout_secs,
+        );
+    }
     let op = x11::X11Operation::from_str(operation)?;
     let _details = x11::validate_action_params(
         window_id, pid, display, operation, x, y, text, button, output_dir,
