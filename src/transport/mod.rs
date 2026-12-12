@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod backend;
+pub(crate) mod ciw;
 pub mod contract;
 pub mod daemon_lifecycle;
 pub mod host_keys;

@@ -1,0 +1,81 @@
+#![cfg(unix)]
+use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+#[test]
+fn submit_checks_identity_and_never_continues_after_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let tool = root.join("xdotool");
+    fs::write(
+        &tool,
+        r#"#!/bin/sh
+echo "$*" >> "$HOME/events"
+[ "$1" != "$FAIL" ] || exit 9
+case "$1" in
+ getwindowpid) echo 123;;
+ getactivewindow) if [ "$FAIL" = focus ] && [ -e "$HOME/typed" ]; then echo 43; else echo 42; fi;;
+ getwindowgeometry) printf 'WIDTH=640\nHEIGHT=480\n';;
+ type) touch "$HOME/typed";;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(tool, fs::Permissions::from_mode(0o700)).unwrap();
+    let expression = "printf(\"don't $(echo expand)\")";
+    for fail in [
+        "windowactivate",
+        "getwindowgeometry",
+        "click",
+        "key",
+        "type",
+        "focus",
+        "pid",
+        "",
+    ] {
+        fs::write(root.join("events"), "").unwrap();
+        let _ = fs::remove_file(root.join("typed"));
+        let out = Command::new(env!("CARGO_BIN_EXE_vcli"))
+            .env_clear()
+            .env("HOME", root)
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("FAIL", fail)
+            .args([
+                "window",
+                "action-x11",
+                "--direct",
+                "--operation",
+                "ciw-submit",
+                "--pid",
+                if fail == "pid" { "124" } else { "123" },
+                "--window-id",
+                "0x2a",
+                "--display",
+                ":0",
+                "--text",
+                expression,
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        let log = fs::read_to_string(root.join("events")).unwrap();
+        assert!(!log.is_empty(), "{fail}: {out:?}");
+        assert_eq!(
+            out.status.success(),
+            fail.is_empty(),
+            "{fail}: {out:?} {log}"
+        );
+        assert_eq!(
+            log.matches("key --window 42 Return").count(),
+            usize::from(fail.is_empty()),
+            "{log}"
+        );
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("expand"));
+        if fail.is_empty() {
+            assert!(log.contains("mousemove --window 42 320 460"));
+            assert!(log.contains(expression));
+            let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(json["submitted"], true);
+        }
+    }
+}
