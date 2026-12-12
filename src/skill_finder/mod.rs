@@ -25,6 +25,8 @@
 
 #![allow(dead_code)]
 
+#[cfg(unix)]
+mod index;
 mod parser;
 
 pub use parser::{parse_fnd_directory, SkillEntry};
@@ -129,6 +131,22 @@ impl SKILLFinder {
         self.entries = parse_fnd_directory(&dir);
         self.loaded = true;
         Ok(())
+    }
+
+    pub(crate) fn load_query(&mut self, dir: PathBuf, exact: Option<&str>) -> std::io::Result<()> {
+        #[cfg(unix)]
+        if let Some(query) = exact {
+            let root = crate::runtime_paths::cache_subdir(&["finder-index-v1"]);
+            if let Ok(entries) = index::lookup(&dir, query, &root) {
+                self.source_dir = Some(dir);
+                self.entries = entries;
+                self.loaded = true;
+                return Ok(());
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = exact;
+        self.load(dir)
     }
 
     /// Check if entries are loaded
@@ -602,24 +620,26 @@ pub fn load_or_sync(
     ssh_key: Option<&str>,
     cadence_cshrc: Option<&str>,
 ) -> std::io::Result<PathBuf> {
-    if let Some(cache) = cache_dir(host) {
-        if cache.exists() {
-            let count = cache_file_count(host);
-            if count > 0 {
-                finder.load(&cache)?;
-                return Ok(cache);
-            }
-        }
-    }
-
-    let _ = sync_from_remote(host, ssh_target, ssh_key, cadence_cshrc, Some(|_: &str| ()))?;
-
-    let cache = cache_dir(host).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "Cache directory not found")
-    })?;
-
+    let cache = resolve_cache(host, ssh_target, ssh_key, cadence_cshrc)?;
     finder.load(&cache)?;
     Ok(cache)
+}
+
+pub(crate) fn resolve_cache(
+    host: &str,
+    ssh_target: &str,
+    ssh_key: Option<&str>,
+    cadence_cshrc: Option<&str>,
+) -> std::io::Result<PathBuf> {
+    if let Some(cache) = cache_dir(host) {
+        if cache.exists() && cache_file_count(host) > 0 {
+            return Ok(cache);
+        }
+    }
+    sync_from_remote(host, ssh_target, ssh_key, cadence_cshrc, Some(|_: &str| ()))?;
+    cache_dir(host).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "Cache directory not found")
+    })
 }
 
 /// Clear cache for a host

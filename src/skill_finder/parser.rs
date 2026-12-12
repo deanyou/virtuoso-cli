@@ -100,8 +100,9 @@ pub fn parse_fnd_content(content: &str, source_file: &str) -> Vec<SkillEntry> {
         }
         i += 1;
 
-        let mut fields: Vec<String> = Vec::new();
-        while fields.len() < 3 && i < bytes.len() {
+        let mut fields = [""; 3];
+        let mut count = 0;
+        while count < fields.len() && i < bytes.len() {
             i = skip_ws_and_comments(bytes, i);
             if i >= bytes.len() || bytes[i] != b'"' {
                 break;
@@ -115,14 +116,15 @@ pub fn parse_fnd_content(content: &str, source_file: &str) -> Vec<SkillEntry> {
             if i < bytes.len() {
                 i += 1;
             }
-            fields.push(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+            fields[count] = &content[start..end];
+            count += 1;
         }
 
-        if fields.len() == 3 && !fields[0].is_empty() {
+        if count == fields.len() && !fields[0].is_empty() {
             entries.push(SkillEntry {
-                name: fields.remove(0),
-                syntax: fields.remove(0),
-                description: fields.remove(0),
+                name: fields[0].to_owned(),
+                syntax: fields[1].to_owned(),
+                description: fields[2].to_owned(),
                 source_file: Some(source_file.to_string()),
             });
         }
