@@ -3,12 +3,17 @@ use crate::error::{Result, VirtuosoError};
 use crate::transport::contract::{CommandRequest, RemoteTransport, UploadFileRequest};
 use crate::transport::ssh::shell_quote;
 use std::path::Path;
+mod cache;
 
 pub(super) fn stage_remote_file(transport: &dyn RemoteTransport, local: &Path) -> Result<String> {
     let filename = local
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| VirtuosoError::Config("SKILL filename must be UTF-8".into()))?;
+
+    if crate::config::skill_upload_cache_enabled() {
+        return cache::stage(transport, local, filename);
+    }
 
     let staging = if local.is_symlink() {
         let directory = tempfile::tempdir()?;
