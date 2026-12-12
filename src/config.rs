@@ -4,6 +4,10 @@ use serde::Serialize;
 use std::env;
 use std::path::PathBuf;
 
+pub(crate) fn skill_upload_cache_enabled() -> bool {
+    env::var("VB_SKILL_UPLOAD_CACHE").as_deref() == Ok("1")
+}
+
 /// Functional role split for the multi-host EDA layout.
 ///
 /// A single EDA environment may have several distinct hosts:
