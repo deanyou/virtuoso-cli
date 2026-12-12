@@ -48,3 +48,16 @@ the index created during setup. The script checks index creation and verifies
 that the warm file retains its identity and modification time. It removes
 the first index outside the timer. This measures reuse versus rebuilding,
 not speedup over an older release. OS filesystem caches remain warm.
+
+## Non-exact searches
+
+Fuzzy, prefix, suffix and regex searches scan one source file at a time.
+They keep at most the requested number of results after each record,
+ordered by name and then discovery order. Once the result set is full,
+a name that sorts at or after the last retained name cannot improve it.
+Equal names retain the original order even at the limit. The scanner still
+reads all files for a positive limit. It does not persist descriptions or
+build a second index.
+
+The two-binary benchmark also compares broad and rare matches with a
+ten-result limit. The description query matches only description text.

@@ -55,11 +55,21 @@ def measure(base, candidate=None, runs=30):
         if rebuild:
             warm = next(indexes[1].iterdir())
             original = warm.stat()
-        for label, args in [
+        cases = [
             ("info", args),
             ("exact", ["find", "dbSample42021", "--mode", "exact"]),
             ("missing", ["info", "notInFixture"]),
-        ]:
+        ]
+        if not rebuild:
+            cases.extend([
+                ("fuzzy", ["find", "dbSample", "--limit", "10"]),
+                ("prefix", ["find", "dbSample", "--mode", "prefix", "--limit", "10"]),
+                ("suffix", ["find", "021", "--mode", "suffix", "--limit", "10"]),
+                ("description", ["find", "additional", "--include-desc", "--limit", "10"]),
+                ("regex", ["find", "^dbSample[0-9]+$", "--mode", "regex", "--limit", "10"]),
+                ("rare", ["find", "42021", "--limit", "10"]),
+            ])
+        for label, args in cases:
             times = [[], []]
             for i in range(runs):
                 results = []

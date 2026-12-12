@@ -238,7 +238,14 @@ pub fn eval(
 ///
 /// Shared by [`find`] and [`info`] so both answer from exactly the same
 /// source — when they disagreed, `info` was the one that lied.
-fn load_finder(cfg: &Config, refresh: bool, exact: Option<&str>) -> Result<SKILLFinder> {
+fn load_finder(
+    cfg: &Config,
+    refresh: bool,
+    query: &str,
+    mode: SearchMode,
+    limit: usize,
+    desc: bool,
+) -> Result<SKILLFinder> {
     let mut finder = SKILLFinder::new();
 
     if cfg.is_remote() {
@@ -253,12 +260,14 @@ fn load_finder(cfg: &Config, refresh: bool, exact: Option<&str>) -> Result<SKILL
         }
 
         let dir = crate::skill_finder::resolve_cache(&host, &target, ssh_key, cshrc)?;
-        finder.load_query(dir, exact)?;
+        finder.load_query(dir, query, mode, limit, desc)?;
     } else {
         if let Some(dir) = find_skill_finder_dir(cfg)? {
-            finder.load_query(dir, exact).map_err(|e| {
-                VirtuosoError::Config(format!("failed to load SKILL Finder: {}", e))
-            })?;
+            finder
+                .load_query(dir, query, mode, limit, desc)
+                .map_err(|e| {
+                    VirtuosoError::Config(format!("failed to load SKILL Finder: {}", e))
+                })?;
         }
     }
 
@@ -290,7 +299,10 @@ pub fn find(
     let finder = load_finder(
         ctx.config(),
         refresh,
-        (search_mode == SearchMode::Exact).then_some(query),
+        query,
+        search_mode,
+        limit,
+        include_desc,
     )?;
 
     let results: Vec<_> = finder
@@ -341,7 +353,7 @@ pub fn info(ctx: &crate::context::CommandContext, func_name: &str) -> Result<Val
         return Err(VirtuosoError::Config("function name is required".into()));
     }
 
-    let finder = load_finder(ctx.config(), false, Some(func_name))?;
+    let finder = load_finder(ctx.config(), false, func_name, SearchMode::Exact, 1, false)?;
 
     if let Some(e) = finder
         .search(func_name, SearchMode::Exact, 1, false)

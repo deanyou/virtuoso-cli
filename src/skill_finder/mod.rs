@@ -78,6 +78,29 @@ impl std::str::FromStr for SearchMode {
     }
 }
 
+fn matcher(query: &str, mode: SearchMode, desc: bool) -> impl Fn(&str, &str) -> bool + '_ {
+    let lower = query.to_lowercase();
+    let regex = if mode == SearchMode::Regex {
+        regex::Regex::new(&format!("(?i){query}")).ok()
+    } else {
+        None
+    };
+    move |name, description| match mode {
+        SearchMode::Exact => name == query,
+        SearchMode::Prefix if desc => name.to_lowercase().starts_with(&lower),
+        SearchMode::Suffix if desc => name.to_lowercase().ends_with(&lower),
+        SearchMode::Prefix => name.starts_with(query),
+        SearchMode::Suffix => name.ends_with(query),
+        SearchMode::Regex => regex
+            .as_ref()
+            .is_some_and(|r| r.is_match(name) || (desc && r.is_match(description))),
+        SearchMode::Fuzzy => {
+            name.to_lowercase().contains(&lower)
+                || (desc && description.to_lowercase().contains(&lower))
+        }
+    }
+}
+
 /// SKILL Finder for querying Cadence SKILL API documentation.
 pub struct SKILLFinder {
     /// Path to the SKILL Finder root directory
@@ -133,9 +156,48 @@ impl SKILLFinder {
         Ok(())
     }
 
-    pub(crate) fn load_query(&mut self, dir: PathBuf, exact: Option<&str>) -> std::io::Result<()> {
+    pub(crate) fn load_query(
+        &mut self,
+        dir: PathBuf,
+        query: &str,
+        mode: SearchMode,
+        limit: usize,
+        desc: bool,
+    ) -> std::io::Result<()> {
+        if !dir.exists() {
+            return self.load(dir);
+        }
+        if mode != SearchMode::Exact {
+            let matches = matcher(query, mode, desc);
+            let mut best = std::collections::BTreeMap::<(String, usize), SkillEntry>::new();
+            // Keep the first definitions when equal names straddle the limit.
+            let mut ordinal = 0usize;
+            if limit > 0 {
+                parser::visit_directory(&dir, |fields, file| {
+                    let name = fields[0];
+                    if best.len() == limit
+                        && best
+                            .last_key_value()
+                            .is_some_and(|((last, _), _)| name >= last.as_str())
+                    {
+                        return;
+                    }
+                    if matches(name, fields[2]) {
+                        best.insert((name.to_owned(), ordinal), parser::owned(fields, file));
+                        ordinal += 1;
+                        if best.len() > limit {
+                            best.pop_last();
+                        }
+                    }
+                });
+            }
+            self.entries = best.into_values().collect();
+            self.source_dir = Some(dir);
+            self.loaded = true;
+            return Ok(());
+        }
         #[cfg(unix)]
-        if let Some(query) = exact {
+        {
             let root = crate::runtime_paths::cache_subdir(&["finder-index-v1"]);
             if let Ok(entries) = index::lookup(&dir, query, &root) {
                 self.source_dir = Some(dir);
@@ -144,8 +206,6 @@ impl SKILLFinder {
                 return Ok(());
             }
         }
-        #[cfg(not(unix))]
-        let _ = exact;
         self.load(dir)
     }
 
@@ -185,99 +245,15 @@ impl SKILLFinder {
             return Vec::new();
         }
 
-        let results: Vec<&SkillEntry> = if include_desc {
-            self.search_with_description(query, mode)
-        } else {
-            match mode {
-                SearchMode::Exact => self.exact_match(query),
-                SearchMode::Prefix => self.prefix_match(query),
-                SearchMode::Suffix => self.suffix_match(query),
-                SearchMode::Regex => self.regex_match(query),
-                SearchMode::Fuzzy => self.fuzzy_match(query),
-            }
-        };
-
-        let mut sorted: Vec<_> = results;
+        let matches = matcher(query, mode, include_desc);
+        let mut sorted: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|e| matches(&e.name, &e.description))
+            .collect();
         sorted.sort_by(|a, b| a.name.cmp(&b.name));
-
-        sorted.into_iter().take(limit).collect()
-    }
-
-    /// Name OR description match. Used when `include_desc` is true.
-    /// For non-fuzzy modes we fall back to the same name-only matcher so
-    /// users don't get surprising description-only hits for `prefix:`/`suffix:`
-    /// (which are name-shape filters by definition).
-    fn search_with_description(&self, query: &str, mode: SearchMode) -> Vec<&SkillEntry> {
-        let q = query.to_lowercase();
-        match mode {
-            SearchMode::Exact => self.exact_match(query),
-            SearchMode::Prefix => self
-                .entries
-                .iter()
-                .filter(|e| e.name.to_lowercase().starts_with(&q))
-                .collect(),
-            SearchMode::Suffix => self
-                .entries
-                .iter()
-                .filter(|e| e.name.to_lowercase().ends_with(&q))
-                .collect(),
-            SearchMode::Regex => {
-                let pattern = match regex::Regex::new(&format!("(?i){query}")) {
-                    Ok(p) => p,
-                    Err(_) => return Vec::new(),
-                };
-                self.entries
-                    .iter()
-                    .filter(|e| pattern.is_match(&e.name) || pattern.is_match(&e.description))
-                    .collect()
-            }
-            SearchMode::Fuzzy => self
-                .entries
-                .iter()
-                .filter(|e| {
-                    let name = e.name.to_lowercase();
-                    let desc = e.description.to_lowercase();
-                    name.contains(&q) || desc.contains(&q)
-                })
-                .collect(),
-        }
-    }
-
-    fn exact_match(&self, query: &str) -> Vec<&SkillEntry> {
-        self.entries.iter().filter(|e| e.name == query).collect()
-    }
-
-    fn prefix_match(&self, query: &str) -> Vec<&SkillEntry> {
-        self.entries
-            .iter()
-            .filter(|e| e.name.starts_with(query))
-            .collect()
-    }
-
-    fn suffix_match(&self, query: &str) -> Vec<&SkillEntry> {
-        self.entries
-            .iter()
-            .filter(|e| e.name.ends_with(query))
-            .collect()
-    }
-
-    fn regex_match(&self, query: &str) -> Vec<&SkillEntry> {
-        match regex::Regex::new(&format!("(?i){}", query)) {
-            Ok(pattern) => self
-                .entries
-                .iter()
-                .filter(|e| pattern.is_match(&e.name))
-                .collect(),
-            Err(_) => Vec::new(),
-        }
-    }
-
-    fn fuzzy_match(&self, query: &str) -> Vec<&SkillEntry> {
-        let q = query.to_lowercase();
-        self.entries
-            .iter()
-            .filter(|e| e.name.to_lowercase().contains(&q))
-            .collect()
+        sorted.truncate(limit);
+        sorted
     }
 
     /// Format search results for CLI output
@@ -699,6 +675,49 @@ pub struct SearchOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_search_matches_stable_full_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("sample.fnd"),
+            r#"
+            ("zz" "0" "db")
+            ("dbB" "1" "")
+            ("dbA" "first" "")
+            ("dbA" "second" "")
+            ("DB" "2" "")
+            ("Δdb" "3" "Δ")
+            ("dbA" "third" "")
+        "#,
+        )
+        .unwrap();
+        let mut full = SKILLFinder::new();
+        full.load(dir.path()).unwrap();
+        for (mode, query) in [
+            (SearchMode::Fuzzy, "db"),
+            (SearchMode::Fuzzy, "δ"),
+            (SearchMode::Prefix, "db"),
+            (SearchMode::Suffix, "DB"),
+            (SearchMode::Regex, "^db"),
+            (SearchMode::Regex, "["),
+            (SearchMode::Fuzzy, ""),
+        ] {
+            for desc in [false, true] {
+                for limit in [0, 1, 2, 3, 50, usize::MAX] {
+                    let mut streamed = SKILLFinder::new();
+                    streamed
+                        .load_query(dir.path().to_owned(), query, mode, limit, desc)
+                        .unwrap();
+                    let expected = full.search(query, mode, limit, desc);
+                    assert_eq!(
+                        serde_json::to_value(streamed.entries).unwrap(),
+                        serde_json::to_value(expected).unwrap()
+                    );
+                }
+            }
+        }
+    }
 
     // -- remote finder discovery (defect K) ---------------------------------
 

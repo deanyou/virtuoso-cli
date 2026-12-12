@@ -35,7 +35,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use tracing::{debug, warn};
+use tracing::warn;
 
 /// A single SKILL function entry from the .fnd database.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,10 +80,23 @@ fn collapse_whitespace(s: &str) -> String {
 /// The format is a top-level sequence of `("name" "syntax" "desc")`
 /// SKILL list literals separated by whitespace and `;`-comments. We
 /// emit one `SkillEntry` per well-formed triple. Anything malformed
-/// is skipped silently (with a `tracing::debug!` so curious users
-/// can investigate if needed).
+/// is skipped silently.
 pub fn parse_fnd_content(content: &str, source_file: &str) -> Vec<SkillEntry> {
     let mut entries = Vec::new();
+    visit_fields(content, |fields| entries.push(owned(fields, source_file)));
+    entries
+}
+
+pub(super) fn owned(fields: [&str; 3], source_file: &str) -> SkillEntry {
+    SkillEntry {
+        name: fields[0].to_owned(),
+        syntax: fields[1].to_owned(),
+        description: fields[2].to_owned(),
+        source_file: Some(source_file.to_owned()),
+    }
+}
+
+fn visit_fields(content: &str, mut visit: impl FnMut([&str; 3])) {
     let bytes = content.as_bytes();
     let mut i = 0;
 
@@ -121,12 +134,7 @@ pub fn parse_fnd_content(content: &str, source_file: &str) -> Vec<SkillEntry> {
         }
 
         if count == fields.len() && !fields[0].is_empty() {
-            entries.push(SkillEntry {
-                name: fields[0].to_owned(),
-                syntax: fields[1].to_owned(),
-                description: fields[2].to_owned(),
-                source_file: Some(source_file.to_string()),
-            });
+            visit(fields);
         }
 
         i = skip_ws_and_comments(bytes, i);
@@ -134,9 +142,6 @@ pub fn parse_fnd_content(content: &str, source_file: &str) -> Vec<SkillEntry> {
             i += 1;
         }
     }
-
-    debug!("Parsed {} entries from {}", entries.len(), source_file);
-    entries
 }
 
 /// Skip whitespace and `;`-line-comments starting at `start`.
@@ -161,17 +166,21 @@ fn skip_ws_and_comments(bytes: &[u8], start: usize) -> usize {
 /// Parse all .fnd files in a directory.
 pub fn parse_fnd_directory(dir: &Path) -> Vec<SkillEntry> {
     let mut all_entries = Vec::new();
+    visit_directory(dir, |fields, file| all_entries.push(owned(fields, file)));
+    all_entries
+}
 
+pub(super) fn visit_directory(dir: &Path, mut visit: impl FnMut([&str; 3], &str)) {
     if !dir.exists() {
         warn!("SKILL Finder directory does not exist: {}", dir.display());
-        return all_entries;
+        return;
     }
 
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) => {
             warn!("Failed to read directory {}: {}", dir.display(), e);
-            return all_entries;
+            return;
         }
     };
 
@@ -183,11 +192,8 @@ pub fn parse_fnd_directory(dir: &Path) -> Vec<SkillEntry> {
                     let file_name = path
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .unwrap_or("unknown")
-                        .to_string();
-                    let entries = parse_fnd_content(&content, &file_name);
-                    debug!("Parsed {} entries from {}", entries.len(), path.display());
-                    all_entries.extend(entries);
+                        .unwrap_or("unknown");
+                    visit_fields(&content, |fields| visit(fields, file_name));
                 }
                 Err(e) => {
                     warn!("Failed to read {}: {}", path.display(), e);
@@ -195,8 +201,6 @@ pub fn parse_fnd_directory(dir: &Path) -> Vec<SkillEntry> {
             }
         }
     }
-
-    all_entries
 }
 
 #[cfg(test)]
