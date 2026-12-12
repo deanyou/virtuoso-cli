@@ -774,7 +774,13 @@ enum CellCmd {
     },
 
     /// Get info about the currently open cellview
-    Info,
+    Info {
+        #[arg(
+            long,
+            help = "Include instance, net, terminal and shape counts in one read"
+        )]
+        counts: bool,
+    },
 
     /// Verify native grid fidelity and detect decorative supply tails.
     ///
@@ -2352,7 +2358,8 @@ fn dispatch_cell(
         } => commands::cell::open(ctx, &lib, &cell, &view, &mode, dry_run),
         CellCmd::Save => commands::cell::save(ctx),
         CellCmd::Close { discard } => commands::cell::close(ctx, !discard),
-        CellCmd::Info => commands::cell::info(ctx),
+        CellCmd::Info { counts: false } => commands::cell::info(ctx),
+        CellCmd::Info { counts: true } => commands::cell::info_counts(ctx),
         CellCmd::VerifyNative { lib, cell, view } => {
             let v = commands::cell::verify_native(ctx, &lib, &cell, &view)?;
             if v.get("status").and_then(|s| s.as_str()) == Some("drift") {

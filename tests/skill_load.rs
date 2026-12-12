@@ -228,3 +228,49 @@ fn raw_nil_remains_a_valid_expression_result() {
     let value: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["output"], "nil");
 }
+
+#[test]
+fn cell_counts_read_identity_and_counts_together() {
+    let bridge = Bridge::new(b"\x02(\"demo\" \"inv\" \"schematic\" 10 8 2 0)");
+    let out = bridge.run("cell", &["cell", "info", "--counts"]);
+    assert_success(&out);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"lib":"demo","cell":"inv","view":"schematic","counts":{"instances":10,"nets":8,"terminals":2,"shapes":0}})
+    );
+    let req = bridge
+        .requests
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(req.matches("length(cv~>").count(), 4);
+    assert_eq!(req.matches("geGetEditCellView()").count(), 1);
+    assert!(bridge.requests.try_recv().is_err());
+}
+#[test]
+fn cell_counts_fail_closed_and_plain_info_stays_small() {
+    for response in [
+        b"\x02nil".as_slice(),
+        b"\x02(\"demo\" \"inv\" \"schematic\" 1)",
+        b"\x15failed",
+    ] {
+        let bridge = Bridge::new(response);
+        assert!(!bridge
+            .run("cell", &["cell", "info", "--counts"])
+            .status
+            .success());
+    }
+    let bridge = Bridge::new(b"\x02(\"demo\" \"inv\" \"schematic\")");
+    let out = bridge.run("cell", &["cell", "info"]);
+    assert_success(&out);
+    assert!(!bridge
+        .requests
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .contains("length("));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"lib":"demo","cell":"inv","view":"schematic"})
+    );
+}
