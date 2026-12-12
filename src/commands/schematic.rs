@@ -3,6 +3,7 @@ use std::fs;
 
 use crate::client::bridge::VirtuosoClient;
 use crate::client::editor::SchematicEditor;
+use crate::client::schematic_ops::SchematicOps;
 use crate::error::{Result, VirtuosoError};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -319,6 +320,25 @@ pub struct SpecPin {
     pub sigtype: Option<String>,
 }
 
+fn placement_expression(inst: &SpecInstance) -> Result<String> {
+    let (lib, cell) = inst.master.split_once('/').ok_or_else(|| {
+        VirtuosoError::Config(format!(
+            "Instance {} master '{}' must be lib/cell",
+            inst.name, inst.master
+        ))
+    })?;
+    let ops = SchematicOps;
+    let create = ops.create_instance(
+        lib,
+        cell,
+        "symbol",
+        &inst.name,
+        (inst.x, inst.y),
+        inst.orient.as_str(),
+    );
+    Ok(ops.bind_created(&create, &inst.name, &inst.params))
+}
+
 pub fn build(spec_path: &str) -> Result<Value> {
     let spec_str = fs::read_to_string(spec_path)
         .map_err(|e| VirtuosoError::Config(format!("Cannot read spec file {spec_path}: {e}")))?;
@@ -339,27 +359,12 @@ pub fn build(spec_path: &str) -> Result<Value> {
         )));
     }
 
-    let mut ed = SchematicEditor::new(&client);
-    for inst in &spec.instances {
-        let (lib, cell) = inst.master.split_once('/').ok_or_else(|| {
-            VirtuosoError::Config(format!(
-                "Instance {} master '{}' must be lib/cell",
-                inst.name, inst.master
-            ))
-        })?;
-        ed.add_instance(
-            lib,
-            cell,
-            "symbol",
-            &inst.name,
-            (inst.x, inst.y),
-            inst.orient.as_str(),
-        );
-        for (k, v) in &inst.params {
-            ed.set_param(&inst.name, k, v);
-        }
-    }
-    let r = ed.execute()?;
+    let placement = spec
+        .instances
+        .iter()
+        .map(placement_expression)
+        .collect::<Result<Vec<_>>>()?;
+    let r = client.execute_operations(&placement)?;
     if !r.skill_ok() {
         return Err(VirtuosoError::Execution(format!(
             "Failed to place instances: {}",
@@ -367,7 +372,7 @@ pub fn build(spec_path: &str) -> Result<Value> {
         )));
     }
 
-    {
+    if !spec.connections.is_empty() || !spec.globals.is_empty() {
         let mut assignments: Vec<(String, String, String)> = Vec::new();
         for c in &spec.connections {
             let (i1, t1) = c.from.split_once(':').ok_or_else(|| {
@@ -401,7 +406,10 @@ pub fn build(spec_path: &str) -> Result<Value> {
         )
         .map_err(|e| VirtuosoError::Config(format!("Cannot write helper: {e}")))?;
         let r = client.execute_skill(
-            &format!(r#"load("{path}")"#, path = helper_path.display()),
+            &format!(
+                r#"load("{path}")"#,
+                path = crate::client::bridge::escape_skill_string(&helper_path.to_string_lossy())
+            ),
             None,
         )?;
         if !r.skill_ok() {
@@ -411,24 +419,20 @@ pub fn build(spec_path: &str) -> Result<Value> {
             )));
         }
 
-        let mut lines = vec!["let((cv)".to_string(), "cv = RB_SCH_CV".to_string()];
-        for (inst, term, net) in &assignments {
-            lines.push(format!(
-                r#"RB_connectTerminal(cv "{inst}" "{term}" "{net}")"#
-            ));
-        }
-        lines.push("t)".to_string());
-
+        let script = SchematicOps::connection_script(&assignments);
         let script_file = tempfile::Builder::new()
             .prefix("rb_schematic_conn_")
             .suffix(".il")
             .tempfile()
             .map_err(|e| VirtuosoError::Config(format!("Cannot create temp script: {e}")))?;
         let script_path = script_file.path();
-        fs::write(script_path, lines.join("\n"))
+        fs::write(script_path, script)
             .map_err(|e| VirtuosoError::Config(format!("Cannot write script: {e}")))?;
         let r = client.execute_skill(
-            &format!(r#"load("{path}")"#, path = script_path.display()),
+            &format!(
+                r#"load("{path}")"#,
+                path = crate::client::bridge::escape_skill_string(&script_path.to_string_lossy())
+            ),
             None,
         )?;
         if !r.skill_ok() {
@@ -587,4 +591,35 @@ pub fn polish_label(
         "auto_rotate": auto_rotate,
         "offset": offset,
     }))
+}
+
+#[cfg(test)]
+mod build_tests {
+    use super::*;
+
+    #[test]
+    fn reuse_created_instance_without_skipping_cdf_validation() {
+        let spec = serde_json::from_value(
+            json!({"name":"M1","master":"lib/nmos","params":{"w":"2u","l":"1u"}}),
+        )
+        .unwrap();
+        let body = placement_expression(&spec).unwrap();
+        assert_eq!(body.matches("dbCreateInst(").count(), 1);
+        assert_eq!(body.matches("inst = rbCreated").count(), 2);
+        assert_eq!(body.matches("cdfGetInstCDF(").count(), 2);
+        assert!(!body.contains("cv~>instances"));
+        assert!(SchematicOps
+            .set_instance_param("M1", "w", "1u")
+            .contains("cv~>instances"));
+    }
+
+    #[test]
+    fn index_once_and_check_each_connection() {
+        let rows = vec![("M1".into(), "G".into(), "a\"b".into()); 1000];
+        let body = SchematicOps::connection_script(&rows);
+        assert_eq!(body.matches("cv~>instances").count(), 1);
+        assert_eq!(body.matches("unless(RB_connectTerminal(").count(), 1000);
+        assert_eq!(body.matches(r#""a\"b" rbIndex)"#).count(), 1000);
+        assert_eq!(SchematicOps::connection_script(&[]), "t");
+    }
 }
