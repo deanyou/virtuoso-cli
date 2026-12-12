@@ -380,7 +380,7 @@ pub fn info(ctx: &crate::context::CommandContext, func_name: &str) -> Result<Val
         "func_name": func_name,
         "found": false,
         "reason": "no entry in the SKILL Finder databases",
-        "entries_loaded": finder.len(),
+        "entries_loaded": finder.source_count(),
         "suggestions": suggestions,
         "hint": "On IC23.1 an undocumented function is almost always an undefined \
                  one. Confirm with getd('<fn>) before calling it.",

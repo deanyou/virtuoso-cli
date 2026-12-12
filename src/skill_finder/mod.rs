@@ -109,6 +109,7 @@ pub struct SKILLFinder {
     entries: Vec<SkillEntry>,
     /// Whether entries have been loaded from disk
     loaded: bool,
+    indexed_total: Option<usize>,
 }
 
 impl Default for SKILLFinder {
@@ -121,6 +122,7 @@ impl SKILLFinder {
     /// Create a new empty SKILL Finder
     pub fn new() -> Self {
         Self {
+            indexed_total: None,
             source_dir: None,
             entries: Vec::new(),
             loaded: false,
@@ -135,6 +137,7 @@ impl SKILLFinder {
     #[doc(hidden)]
     pub fn for_test(entries: Vec<SkillEntry>) -> Self {
         Self {
+            indexed_total: None,
             source_dir: None,
             entries,
             loaded: true,
@@ -150,6 +153,7 @@ impl SKILLFinder {
                 format!("SKILL Finder directory not found: {}", dir.display()),
             ));
         }
+        self.indexed_total = None;
         self.source_dir = Some(dir.clone());
         self.entries = parse_fnd_directory(&dir);
         self.loaded = true;
@@ -167,46 +171,88 @@ impl SKILLFinder {
         if !dir.exists() {
             return self.load(dir);
         }
-        if mode != SearchMode::Exact {
-            let matches = matcher(query, mode, desc);
-            let mut best = std::collections::BTreeMap::<(String, usize), SkillEntry>::new();
-            // Keep the first definitions when equal names straddle the limit.
-            let mut ordinal = 0usize;
-            if limit > 0 {
-                parser::visit_directory(&dir, |fields, file| {
-                    let name = fields[0];
-                    if best.len() == limit
-                        && best
-                            .last_key_value()
-                            .is_some_and(|((last, _), _)| name >= last.as_str())
-                    {
-                        return;
-                    }
-                    if matches(name, fields[2]) {
-                        best.insert((name.to_owned(), ordinal), parser::owned(fields, file));
-                        ordinal += 1;
-                        if best.len() > limit {
-                            best.pop_last();
-                        }
-                    }
-                });
+        self.indexed_total = None;
+        let (search_mode, max_results) = if mode == SearchMode::Exact {
+            #[cfg(unix)]
+            {
+                let root = crate::runtime_paths::cache_subdir(&["finder-index-v1"]);
+                let Ok((entries, total)) = index::lookup(&dir, query, &root) else {
+                    return self.load(dir);
+                };
+                self.indexed_total = Some(total);
+                if !entries.is_empty() {
+                    self.source_dir = Some(dir);
+                    self.entries = entries;
+                    self.loaded = true;
+                    return Ok(());
+                }
+                (SearchMode::Fuzzy, 10)
             }
-            self.entries = best.into_values().collect();
-            self.source_dir = Some(dir);
-            self.loaded = true;
-            return Ok(());
-        }
+            #[cfg(not(unix))]
+            return self.load(dir);
+        } else {
+            (mode, limit)
+        };
+        let matches = matcher(query, search_mode, desc);
+        let scan = |paths: &[PathBuf]| {
+            let mut best = std::collections::BTreeMap::<(String, usize), SkillEntry>::new();
+            let mut ordinal = 0usize;
+            let mut visit = |fields: [&str; 3], file: &str| {
+                let name = fields[0];
+                if best.len() == max_results
+                    && best
+                        .last_key_value()
+                        .is_some_and(|((last, _), _)| name >= last.as_str())
+                {
+                    return;
+                }
+                if matches(name, fields[2]) {
+                    best.insert((name.to_owned(), ordinal), parser::owned(fields, file));
+                    ordinal += 1;
+                    if best.len() > max_results {
+                        best.pop_last();
+                    }
+                }
+            };
+            if max_results > 0 {
+                for path in paths {
+                    let content = std::fs::read_to_string(path)?;
+                    let file = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("unknown");
+                    parser::visit_fields(&content, |fields| visit(fields, file));
+                }
+            }
+            Ok::<Vec<SkillEntry>, std::io::Error>(best.into_values().collect())
+        };
         #[cfg(unix)]
-        {
-            let root = crate::runtime_paths::cache_subdir(&["finder-index-v1"]);
-            if let Ok(entries) = index::lookup(&dir, query, &root) {
+        if max_results <= 1024 {
+            if let Ok(entries) = index::search(&dir, query, search_mode, max_results, desc, scan) {
                 self.source_dir = Some(dir);
                 self.entries = entries;
                 self.loaded = true;
                 return Ok(());
             }
         }
-        self.load(dir)
+        let paths: Vec<_> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|item| item.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "fnd"))
+            .collect();
+        let Ok(entries) = scan(&paths) else {
+            return self.load(dir);
+        };
+        self.source_dir = Some(dir);
+        self.entries = entries;
+        self.loaded = true;
+        Ok(())
+    }
+
+    pub(crate) fn source_count(&self) -> usize {
+        self.indexed_total.unwrap_or(self.entries.len())
     }
 
     /// Check if entries are loaded

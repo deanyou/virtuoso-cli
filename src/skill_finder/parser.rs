@@ -96,7 +96,7 @@ pub(super) fn owned(fields: [&str; 3], source_file: &str) -> SkillEntry {
     }
 }
 
-fn visit_fields(content: &str, mut visit: impl FnMut([&str; 3])) {
+pub(super) fn visit_fields(content: &str, mut visit: impl FnMut([&str; 3])) {
     let bytes = content.as_bytes();
     let mut i = 0;
 

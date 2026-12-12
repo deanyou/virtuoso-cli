@@ -59,3 +59,52 @@ fn exact_index_handles_duplicates_misses_mutation_and_damage() {
     fs::write(&cache, b"not a directory").unwrap();
     assert_eq!(invoke(root, &info)["syntax"], "new");
 }
+
+#[test]
+fn repeated_search_preserves_order_and_invalidates_empty_and_partial_results() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.join("doc");
+    fs::create_dir(&dir).unwrap();
+    let a = dir.join("a.fnd");
+    let b = dir.join("b.fnd");
+    fs::write(&a, r#"("dbB" "1" "hidden") ("dbB" "2" "hidden")"#).unwrap();
+    fs::write(&b, r#"("dbZ" "3" "hidden")"#).unwrap();
+    let args = ["skill", "find", "db", "--limit", "2"];
+    let initial = invoke(root, &args);
+    assert_eq!(initial["entries"][1]["syntax"], "2");
+    assert_eq!(invoke(root, &args), initial);
+    let cache = root.join("cache/virtuoso_bridge/finder-search-v1");
+    let file = fs::read_dir(&cache)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(&file, b"bad").unwrap();
+    assert_eq!(invoke(root, &args), initial);
+    assert!(fs::metadata(file).unwrap().len() > 64);
+    let empty = ["skill", "find", "hidden"];
+    assert_eq!(invoke(root, &empty)["count"], 0);
+    assert_eq!(invoke(root, &empty)["count"], 0);
+    assert_eq!(
+        invoke(root, &["skill", "find", "hidden", "--include-desc"])["count"],
+        3
+    );
+    let miss = ["skill", "info", "db"];
+    for _ in 0..2 {
+        let response = invoke(root, &miss);
+        assert_eq!(
+            response["suggestions"],
+            serde_json::json!(["dbB", "dbB", "dbZ"])
+        );
+        assert_eq!(response["entries_loaded"], 3);
+    }
+    fs::write(&b, r#"("dbA" "4" "hidden") ("hidden" "5" "text")"#).unwrap();
+    assert_eq!(invoke(root, &args)["entries"][0]["syntax"], "4");
+    assert_eq!(invoke(root, &empty)["count"], 1);
+    assert_eq!(invoke(root, &miss)["entries_loaded"], 4);
+    fs::remove_dir_all(&cache).unwrap();
+    fs::write(cache, "blocked").unwrap();
+    assert_eq!(invoke(root, &args)["entries"][0]["syntax"], "4");
+}

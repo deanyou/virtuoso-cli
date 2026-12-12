@@ -10,7 +10,7 @@ import tempfile
 import time
 
 
-def measure(base, candidate=None, runs=30):
+def measure(base, candidate=None, runs=30, fresh=False):
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)
         doc = home / "doc"
@@ -24,6 +24,8 @@ def measure(base, candidate=None, runs=30):
         env = dict(PATH=os.environ["PATH"], HOME=tmp, VB_HOME=tmp,
                    VB_SKILL_FINDER_DIR=str(doc))
         rebuild = candidate is None
+        if fresh:
+            print("fresh cache per timed query")
         binaries = [base, candidate or base]
         print("columns:", "rebuild, warm" if rebuild else "baseline, candidate")
         caches = [home / "cache0", home / "cache1"]
@@ -70,8 +72,14 @@ def measure(base, candidate=None, runs=30):
                 ("rare", ["find", "42021", "--limit", "10"]),
             ])
         for label, args in cases:
+            first = [run(idx, args) for idx in (0, 1)]
+            if first[0][0] != first[1][0]:
+                raise ValueError(f"{label} first output differs")
+            print(label, "setup ms", [elapsed for _, elapsed in first])
             times = [[], []]
             for i in range(runs):
+                if fresh:
+                    caches = [home / f"{label}-{i}-{side}" for side in range(2)]
                 results = []
                 for idx in [i % 2, 1 - i % 2]:
                     out, elapsed = run(idx, args)
@@ -91,5 +99,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", help="release binary (alone for Unix rebuild vs warm)")
     parser.add_argument("candidate", nargs="?", help="second binary for revision comparison")
+    parser.add_argument("--fresh", action="store_true",
+                        help="use a fresh cache for each timed query with two binaries")
     options = parser.parse_args()
-    measure(options.base, options.candidate)
+    if options.fresh and not options.candidate:
+        parser.error("--fresh requires two binaries")
+    measure(options.base, options.candidate, fresh=options.fresh)
