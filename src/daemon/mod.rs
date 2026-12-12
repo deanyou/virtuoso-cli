@@ -153,16 +153,19 @@ impl EvalChannel for StdoutEvalChannel {
 
     fn wait_for_callback(&mut self, timeout_secs: u64) -> io::Result<Option<Vec<u8>>> {
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let done = self.done_file();
+        let data_path = self.data_file();
+        let mut initial = [1, 2, 3, 4].into_iter();
         loop {
-            if Instant::now() > deadline {
+            if Instant::now() >= deadline {
                 return Ok(None);
             }
 
-            if self.done_file().exists() {
-                match std::fs::read(self.data_file()) {
+            if done.exists() {
+                match std::fs::read(&data_path) {
                     Ok(mut data) => {
-                        let _ = std::fs::remove_file(self.data_file());
-                        let _ = std::fs::remove_file(self.done_file());
+                        let _ = std::fs::remove_file(&data_path);
+                        let _ = std::fs::remove_file(&done);
                         if data.last() == Some(&RS) {
                             data.pop();
                         }
@@ -174,7 +177,8 @@ impl EvalChannel for StdoutEvalChannel {
                 }
             }
 
-            std::thread::sleep(Duration::from_millis(10));
+            let interval = Duration::from_millis(initial.next().unwrap_or(10));
+            std::thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now())));
         }
     }
 
