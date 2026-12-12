@@ -73,7 +73,6 @@ pub fn append_cmd(args: &[String], session: Option<&str>, exit_code: i32) {
 }
 
 fn recent<T>(path: PathBuf, limit: usize, select: impl FnMut(&str) -> Option<T>) -> Vec<T> {
-    // History uses zero for unlimited, unlike Maestro --tail 0.
     let count = if limit == 0 { usize::MAX } else { limit };
     std::fs::File::open(path)
         .and_then(|file| crate::streaming::tail::matching(file, count, select))

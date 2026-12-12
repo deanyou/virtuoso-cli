@@ -1,10 +1,7 @@
-//! Read newest records first, returning matches in chronological order.
 use std::io::{self, Read, Seek, SeekFrom};
 
 const BLOCK: usize = 16 * 1024;
 
-/// Memory is proportional to the longest visited record plus the selected output.
-/// Decode only complete lines, even when a block splits a UTF-8 character.
 pub(crate) fn matching<T>(
     mut input: impl Read + Seek,
     limit: usize,
