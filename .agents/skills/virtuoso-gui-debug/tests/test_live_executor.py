@@ -983,6 +983,51 @@ class TestSingleSnapshot(unittest.TestCase):
                     ex._run_json([VCLI], 2)
 
 
+class TestWindowWaitFastPath(unittest.TestCase):
+    def test_visible_title_wait_uses_one_rust_poll(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = FakeRunner([
+                res(stdout=SESSIONS_OK),
+                res(stdout=WINDOWS_ONE),
+                res(stdout=json.dumps({"wait_succeeded": True})),
+            ])
+            ex = make_executor(runner, tmp, window_id=WINDOW_ID)
+            self.assertIsNone(ex.precheck(make_scenario()))
+            step = make_step(
+                operation="WINDOW_WAIT",
+                arguments={"window_title": "Virtuoso", "state": "visible"},
+                timeout_seconds=7,
+            )
+            self.assertIsNone(ex.execute(step, 1))
+            self.assertEqual(len(runner.argvs), 3)
+            argv = runner.argvs[-1]
+            self.assertEqual(argv[1:4], ["window", "action-x11", "--window-id"])
+            self.assertIn("--operation", argv)
+            self.assertEqual(argv[argv.index("--operation") + 1], "wait")
+            self.assertEqual(argv[argv.index("--text") + 1], "Virtuoso")
+            self.assertEqual(argv[argv.index("--timeout") + 1], "7")
+
+    def test_visible_title_wait_reports_timeout(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = FakeRunner([
+                res(stdout=SESSIONS_OK),
+                res(stdout=WINDOWS_ONE),
+                res(stdout=json.dumps({"wait_succeeded": False})),
+            ])
+            ex = make_executor(runner, tmp, window_id=WINDOW_ID)
+            self.assertIsNone(ex.precheck(make_scenario()))
+            step = make_step(
+                operation="WINDOW_WAIT",
+                arguments={"window_title": "missing", "state": "visible"},
+                timeout_seconds=2,
+            )
+            result = ex.execute(step, 1)
+            self.assertIn("did not become visible", result["error"])
+            self.assertEqual(len(runner.argvs), 3)
+
+
 class TestSessionAwareArgv(unittest.TestCase):
     """Tests for _vcli_argv_with_session (PR #74)."""
 

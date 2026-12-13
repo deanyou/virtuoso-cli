@@ -964,9 +964,30 @@ class LiveExecutor(Executor):
         return visible
 
     def _wait_for_window(self, step: Step) -> Optional[Dict[str, Any]]:
+        # Rust can keep the remote X11 helper alive while waiting for a title.
+        # This avoids spawning one SSH/CLI/X11 probe per backoff interval.
+        state = step.arguments.get("state", "visible")
+        if state == "visible" and step.arguments.get("window_title"):
+            argv = self._vcli_argv(
+                "window", "action-x11",
+                "--window-id", self.window_id or "",
+                "--display", self._scenario_display or ":0",
+                "--operation", "wait",
+                "--text", step.arguments["window_title"],
+                "--timeout", str(step.timeout_seconds),
+            )
+            if self._scenario_pid and self._scenario_pid > 0:
+                argv += ["--pid", str(self._scenario_pid)]
+            try:
+                result = self._run_json(argv, min(step.timeout_seconds, _TIMEOUT_ACTION))
+            except Exception as exc:  # noqa: BLE001
+                return {"error": f"window wait failed: {exc}"}
+            if result.get("wait_succeeded") is True:
+                return None
+            return {"error": f"window did not become visible within {step.timeout_seconds}s"}
+
         # Condition polling, not a fixed sleep: poll window visibility until
         # the requested state or the step timeout.
-        state = step.arguments.get("state", "visible")
         deadline = time.monotonic() + step.timeout_seconds
         delay = 0.05
         while True:
