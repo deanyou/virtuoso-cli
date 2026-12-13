@@ -11,6 +11,8 @@ Security contract (2026-09-01 live-executor design):
 - timeouts produce a structured ``CommandResult(timed_out=True)``.
 """
 
+import os
+import tempfile
 import re
 import shlex
 import subprocess
@@ -153,7 +155,7 @@ class SshRunner(CommandRunner):
     arbitrary remote commands.
     """
 
-    def __init__(self, vcli_path: str, ssh_host: str):
+    def __init__(self, vcli_path: str, ssh_host: str, *, reuse=False):
         super().__init__(vcli_path)
         if not isinstance(ssh_host, str) or not ssh_host:
             raise CommandError("ssh_host must be a non-empty string")
@@ -165,11 +167,40 @@ class SshRunner(CommandRunner):
                 "(alphanumerics, dots, underscores, hyphens)"
             )
         self.ssh_host = ssh_host
+        if reuse and os.name != "posix":
+            raise CommandError("--ssh-reuse requires a POSIX OpenSSH client")
+        self._reuse = reuse
+        self._mux = None
+
+    def _options(self):
+        if not self._reuse:
+            return []
+        if self._mux is None:
+            # Short path without user-controlled OpenSSH expansion tokens.
+            self._mux = tempfile.TemporaryDirectory(prefix="vgui-", dir="/tmp")
+        return ["-o", "ControlMaster=auto", "-o", "ControlPersist=30s",
+                "-o", "ControlPath=" + self._mux.name + "/ctl"]
+
+    def close(self):
+        mux, self._mux = self._mux, None
+        if mux is None:
+            return
+        path = mux.name + "/ctl"
+        try:
+            if os.path.exists(path):
+                subprocess.run(["ssh", "-S", path, "-O", "exit", "--", self.ssh_host],
+                               shell=False, timeout=2, env=_clean_env(),
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # The idle master also has a short ControlPersist deadline.
+        finally:
+            mux.cleanup()
 
     def ssh_argv(self, vcli_argv: Sequence[str]) -> List[str]:
         """Build the fixed local ssh argv for a vcli command.
 
-        Returns ``["ssh", "--", <host>, <quoted remote command>]`` where the
+        Returns ``["ssh", *options, "--", <host>, <quoted remote command>]`` where the
         remote command is the safely quoted vcli argv.
         """
         items = _validate_argv(vcli_argv)
@@ -179,7 +210,7 @@ class SshRunner(CommandRunner):
                 f"argv[0] must be {self.vcli_path!r}"
             )
         remote = " ".join(shlex.quote(item) for item in items)
-        return ["ssh", "--", self.ssh_host, remote]
+        return ["ssh", *self._options(), "--", self.ssh_host, remote]
 
     def _run_validated(self, argv: List[str], timeout_seconds: int) -> CommandResult:
         full_argv = self.ssh_argv(argv)
@@ -227,7 +258,7 @@ class SshRunner(CommandRunner):
             raise CommandError("remote_path contains forbidden characters")
         if "\x00" in local_path or "\n" in local_path or "\r" in local_path:
             raise CommandError("local_path contains forbidden characters")
-        argv = ["scp", "--", f"{self.ssh_host}:{remote_path}", local_path]
+        argv = ["scp", *self._options(), "--", f"{self.ssh_host}:{remote_path}", local_path]
         start = time.monotonic()
         try:
             proc = subprocess.run(
@@ -272,7 +303,7 @@ class SshRunner(CommandRunner):
         # shell injection even though ssh passes it as a single argument.
         import shlex
         remote_cmd = f"mkdir -p {shlex.quote(remote_path)}"
-        argv = ["ssh", "--", self.ssh_host, remote_cmd]
+        argv = ["ssh", *self._options(), "--", self.ssh_host, remote_cmd]
         start = time.monotonic()
         try:
             proc = subprocess.run(

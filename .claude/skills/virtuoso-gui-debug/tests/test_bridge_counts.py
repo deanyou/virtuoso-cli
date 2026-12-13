@@ -45,6 +45,36 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(argv[6].count("geGetEditCellView()"), 1)
         self.assertNotIn("myLib", argv[6])
 
+    def test_batch_nets_and_counts_share_one_cellview(self):
+        expected = {"nets": 2, "net_exists": {"VDD!": True, "A<0>": False}}
+        check = {"predicate": "cellview_counts", "expected": expected}
+        Step._check_verifier(check, "s")
+        step = make_step(verifier=check)
+        self.assertIsNone(self.executor.precheck(make_scenario()))
+        for suffix, status in [("2 0 1", VerifyStatus.PASSED),
+                               ("2 1 1", VerifyStatus.FAILED),
+                               ("2 0", VerifyStatus.UNAVAILABLE),
+                               ("2 0 2", VerifyStatus.UNAVAILABLE)]:
+            before = len(self.runner.argvs)
+            self.runner.script.append(res(stdout=json.dumps({
+                "status": "success", "output": f'("myLib" "myCell" "schematic" {suffix})'})))
+            result = self.executor.verify(step, 1)
+            self.assertEqual(result.status, status)
+            self.assertEqual(len(self.runner.argvs), before + 1)
+            expr = next(arg for arg in self.runner.argvs[-1] if "geGetEditCellView()" in arg)
+            self.assertEqual(expr.count("geGetEditCellView()"), 1)
+            self.assertEqual(expr.count("dbFindNetByName("), 2)
+            self.assertLess(expr.index("A<0>"), expr.index("VDD!"))
+            if result.ok:
+                self.assertEqual(result.to_trace_details()["observed"], expected)
+
+    def test_bad_net_checks_do_not_launch(self):
+        for nets in [{}, {"a": 1}, {'a")': True}, {"a\nb": False},
+                     {str(i): True for i in range(17)}]:
+            with self.assertRaises(ScenarioValidationError):
+                Step._check_verifier({"predicate": "cellview_counts",
+                                      "expected": {"net_exists": nets}}, "s")
+
     def test_invalid_counts(self):
         for bad in (None, [], {}, {"nets": True}, {"instances": -1}, {"shapes": 1.5},
                     {"bad()": 0}, {"nets": "1"}):

@@ -24,6 +24,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Dict, List, Optional, Union
 
+from .command_runner import SshRunner
 from .cellview_counts import verify_counts
 from .verifier_result import VerifierResult
 from .engine import Executor
@@ -615,6 +616,8 @@ class LiveExecutor(Executor):
         if self._lock is not None:
             self._lock.release()
             self._lock = None
+        if isinstance(self._runner, SshRunner):
+            self._runner.close()
 
     def __del__(self) -> None:
         # Best-effort: release the flock so sequential tests in the same process
@@ -659,7 +662,6 @@ class LiveExecutor(Executor):
         fname = Path(remote_path).name
         local_path = self._output_dir / fname
         try:
-            from .command_runner import SshRunner
             if isinstance(self._runner, SshRunner):
                 scp_result = self._runner.scp_download(remote_path, str(local_path))
                 if scp_result.exit_code != 0:
@@ -727,7 +729,6 @@ class LiveExecutor(Executor):
             if remote_path:
                 fname = _os.path.basename(remote_path)
                 local_path = self._output_dir / fname
-                from .command_runner import SshRunner
                 if isinstance(self._runner, SshRunner):
                     scp_result = self._runner.scp_download(
                         remote_path, str(local_path)
