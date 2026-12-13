@@ -869,9 +869,6 @@ class TestWindowIdDisambiguation(unittest.TestCase):
 
     def test_multi_window_with_window_id_succeeds(self):
         import tempfile
-        # Fast path: display query returns window with matching window_id, PID,
-        # and DISPLAY. Slow path is skipped.  No --window-id flag is used —
-        # the filter selects on the returned window list directly.
         window_b = json.dumps({
             "display": DISPLAY,
             "count": 1,
@@ -889,10 +886,6 @@ class TestWindowIdDisambiguation(unittest.TestCase):
 
     def test_multi_window_with_bad_window_id_rejected(self):
         import tempfile
-        # Fast path filter finds 0 matches (wid 0xdead not in window list),
-        # falls through to slow path which scans the full display, finds two
-        # windows for the PID, and rejects because the explicit window_id does
-        # not match either.
         windows_two = json.dumps({
             "display": DISPLAY,
             "count": 2,
@@ -906,26 +899,15 @@ class TestWindowIdDisambiguation(unittest.TestCase):
             ],
         })
         with tempfile.TemporaryDirectory() as tmp:
-            # Mock sequence: session list, fast-path window-by-id (empty →
-            # wid mismatch), slow-path full display scan (both windows).
-            runner = FakeRunner([
-                res(stdout=SESSIONS_OK),
-                # Fast path: window "0xdead" does not exist on server.
-                res(stdout=json.dumps({"display": DISPLAY, "count": 0,
-                                       "windows": []})),
-                # Slow path: sees both windows for the PID; 0xdead is absent.
-                res(stdout=windows_two),
-            ])
+            runner = FakeRunner([res(stdout=SESSIONS_OK), res(stdout=windows_two)])
             ex = make_executor(runner, tmp, window_id="0xdead")
             err = ex.precheck(make_scenario())
             self.assertIsNotNone(err)
             self.assertIn("not found", err["error"])
 
-    def test_fast_path_display_mismatch_root_level(self):
+    def test_explicit_display_mismatch_root_level(self):
         """Root-level DISPLAY mismatch: server reports a different DISPLAY."""
         import tempfile
-        # Server reports :9 while scenario expects :0. Fast path returns the
-        # mismatch error immediately; slow path is not reached.
         server_display = ":9"
         win_data = json.dumps({
             "display": server_display,
@@ -946,12 +928,9 @@ class TestWindowIdDisambiguation(unittest.TestCase):
             self.assertIn(":0", err["error"])
             self.assertIn(":9", err["error"])
 
-    def test_fast_path_display_mismatch_window_level(self):
+    def test_explicit_display_mismatch_window_level(self):
         """Window-level DISPLAY mismatch: window exists but on a different DISPLAY."""
         import tempfile
-        # Server root display matches scenario (:0), but the window returned
-        # carries a different display field. Fast path filters it out (len=0),
-        # then falls back to slow path which detects the per-window mismatch.
         win_data = json.dumps({
             "display": DISPLAY,
             "count": 2,
@@ -967,16 +946,41 @@ class TestWindowIdDisambiguation(unittest.TestCase):
             ],
         })
         with tempfile.TemporaryDirectory() as tmp:
-            # Fast path: window 0x2 matches window_id+PID but fails the display
-            # check (is on :9 not :0), so filter yields 0 matches and falls back.
-            # Slow path: two windows for PID, explicit window_id matches neither
-            # because 0x2 is on :9, so reject with "not found".
-            runner = FakeRunner([res(stdout=SESSIONS_OK), res(stdout=win_data),
-                                 res(stdout=win_data)])
+            runner = FakeRunner([res(stdout=SESSIONS_OK), res(stdout=win_data)])
             ex = make_executor(runner, tmp, window_id="0x2")
             err = ex.precheck(make_scenario())
             self.assertIsNotNone(err)
             self.assertIn("not found", err["error"])
+
+
+class TestSingleSnapshot(unittest.TestCase):
+    def test_failed_snapshot_never_binds_from_a_second_scan(self):
+        import tempfile
+        duplicate = json.loads(WINDOWS_ONE)
+        duplicate["windows"] *= 2
+        duplicate["count"] = 2
+        for first in (res(stdout=json.dumps(duplicate)), res(stdout='{"windows":[]}'),
+                      res(timed_out=True), res(stdout="not json")):
+            with self.subTest(first=first), tempfile.TemporaryDirectory() as tmp:
+                runner = FakeRunner([res(stdout=SESSIONS_OK), first, res(stdout=WINDOWS_ONE)])
+                ex = make_executor(runner, tmp, window_id=WINDOW_ID)
+                self.assertIn("error", ex.precheck(make_scenario()))
+                self.assertEqual(len(runner.argvs), 2)
+                self.assertIsNone(ex._lock)
+
+    def test_prefixed_object_must_consume_the_output(self):
+        import tempfile
+        prefix = '[INFO] waiting\r\n' * 3000 + '{"bad":}\n'
+        payload = '  {\r\n "name": "中文", "rows": [1, 2]\r\n}'
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = FakeRunner([res(stdout=prefix + payload),
+                                 res(stdout=prefix + payload + "\nextra"),
+                                 res(stdout=prefix + "[1, 2]")])
+            ex = make_executor(runner, tmp)
+            self.assertEqual(ex._run_json([VCLI], 2), json.loads(payload))
+            for _ in range(2):
+                with self.assertRaises(RuntimeError):
+                    ex._run_json([VCLI], 2)
 
 
 class TestSessionAwareArgv(unittest.TestCase):

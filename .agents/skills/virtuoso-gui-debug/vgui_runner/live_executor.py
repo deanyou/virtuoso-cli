@@ -209,20 +209,18 @@ class LiveExecutor(Executor):
         try:
             data = json.loads(stdout)
         except (json.JSONDecodeError, ValueError):
-            # Some vcli subcommands emit INFO log lines (with ANSI escapes)
-            # before the JSON payload. Find the first line that starts a
-            # JSON object/array and parse from there.
+            # Only objects are valid replies. Skip [INFO] lines without
+            # rebuilding the entire remaining output for each log record.
             data = None
-            lines = stdout.splitlines()
-            for idx, line in enumerate(lines):
-                stripped = line.lstrip()
-                if stripped.startswith("{") or stripped.startswith("["):
-                    candidate = "\n".join(lines[idx:])
-                    try:
-                        data = json.loads(candidate)
-                        break
-                    except (json.JSONDecodeError, ValueError):
-                        continue
+            decoder = json.JSONDecoder()
+            for start in re.finditer(r'(?m)^[ \t]*(?=\{\s*["}])', stdout):
+                try:
+                    candidate, end = decoder.raw_decode(stdout, start.end())
+                except ValueError:
+                    continue
+                if end == len(stdout):
+                    data = candidate
+                    break
             if data is None:
                 raise RuntimeError(f"unparseable output: {stdout[:200]}")
         if not isinstance(data, dict):
@@ -284,74 +282,7 @@ class LiveExecutor(Executor):
                     )
                 }
 
-            # Fast path: when --window-id is provided, query the display via vcli
-            # and check whether that window_id is present and bound to the
-            # effective PID.  If exactly one match is found, take it directly —
-            # this skips the multi-window disambiguation error and the full
-            # candidate-loop below.  On any mismatch (0 matches, PID conflict,
-            # multiple windows for the same PID), fall through to the slow path.
-            # Uses Rust binary boundary (vcli) per architecture constraint; no
-            # direct xdotool calls.
-            effective_pid = session_pid or scenario.pid
-            _fast_ok = False
-            if self._explicit_window_id:
-                try:
-                    win_data = self._run_json(
-                        self._vcli_argv(
-                            "window", "list-windows-x11",
-                            "--display", scenario.display,
-                        ),
-                        _TIMEOUT_PRECHECK,
-                    )
-                    reported_display = win_data.get("display")
-                    # Root-level DISPLAY check: the X server answering must
-                    # match what the scenario expects.  A mismatch means the
-                    # server is probing the wrong display and must not be used.
-                    if reported_display and reported_display != scenario.display:
-                        return {
-                            "error": (
-                                f"DISPLAY mismatch: scenario expects {scenario.display}, "
-                                f"X11 server reports {reported_display}"
-                            )
-                        }
-                    wins = win_data.get("windows", [])
-                    # Filter to windows matching the explicit window_id, the
-                    # effective PID, and the scenario's DISPLAY.  A non-unique
-                    # match (0 or >1) falls through to the slow path for
-                    # proper error messages.
-                    matches = [
-                        w for w in wins
-                        if (w.get("dismiss_id") or w.get("window_id"))
-                           == self._explicit_window_id
-                        and w.get("pid") == effective_pid
-                        and (w.get("display") or reported_display) == scenario.display
-                    ]
-                    if len(matches) == 1:
-                        win = matches[0]
-                        geom = win.get("geometry", {})
-                        self._window_width = geom.get("w", 800)
-                        self._window_height = geom.get("h", 600)
-                        self.window_id = self._explicit_window_id
-                        self._scenario_display = (
-                            reported_display or scenario.display
-                        )
-                        self._scenario_pid = int(effective_pid)
-                        _fast_ok = True
-                except Exception:  # noqa: BLE001 — fall back to slow path
-                    pass
-            if _fast_ok:
-                lock = _DisplayLock(scenario.display)
-                try:
-                    lock.acquire()
-                except LockHeldError as exc:
-                    return {"error": f"lock conflict: {exc}"}
-                self._lock = lock
-                self._cellview = scenario.cellview
-                return None
-
-            # Slow path: full display scan, PID binding, multi-window
-            #    disambiguation, and DISPLAY validation.  Reaches here when
-            #    --window-id was not provided or the fast-path match was ambiguous.
+            # Resolve the target against a single DISPLAY snapshot.
             windows_data = self._run_json(
                 self._vcli_argv(
                     "window", "list-windows-x11", "--display", scenario.display
@@ -407,6 +338,9 @@ class LiveExecutor(Executor):
                                 f"{effective_pid} on DISPLAY {scenario.display}"
                             )
                         }
+                    if len(matched) != 1:
+                        return {"error": f"ambiguous --window-id {self._explicit_window_id} "
+                                         f"for PID {effective_pid} on DISPLAY {scenario.display}"}
                     candidates = matched
                 elif len(candidates) > 1:
                     return {
