@@ -1,6 +1,6 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
@@ -72,11 +72,25 @@ pub fn append_cmd(args: &[String], session: Option<&str>, exit_code: i32) {
     }
 }
 
-fn recent<T>(path: PathBuf, limit: usize, select: impl FnMut(&str) -> Option<T>) -> Vec<T> {
-    let count = if limit == 0 { usize::MAX } else { limit };
-    std::fs::File::open(path)
-        .and_then(|file| crate::streaming::tail::matching(file, count, select))
-        .unwrap_or_default()
+fn recent<T>(path: PathBuf, limit: usize, mut select: impl FnMut(&str) -> Option<T>) -> Vec<T> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    if limit != 0 {
+        return crate::streaming::tail::matching(file, limit, select).unwrap_or_default();
+    }
+
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut result = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return result,
+            Ok(_) => result.extend(select(line.lines().next().unwrap_or_default())),
+            Err(_) => return Vec::new(),
+        }
+    }
 }
 
 pub fn load_skill(session_id: &str, limit: usize) -> Vec<SkillEntry> {
@@ -93,4 +107,19 @@ pub fn load_cmd(session_filter: Option<&str>, limit: usize) -> Vec<CmdEntry> {
             .is_none_or(|id| entry.session.as_deref() == Some(id))
             .then_some(entry)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlimited_history_streams_in_order_and_limit_counts_only_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        std::fs::write(&path, "1\r\ninvalid\n2\n3\ninvalid").unwrap();
+        let number = |line: &str| line.parse::<u32>().ok();
+        assert_eq!(recent(path.clone(), 0, number), [1, 2, 3]);
+        assert_eq!(recent(path, 2, number), [2, 3]);
+    }
 }
