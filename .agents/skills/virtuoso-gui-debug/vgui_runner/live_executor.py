@@ -65,6 +65,7 @@ _DISMISS_DIALOG_OP = Operation.DISMISS_DIALOG
 
 _TIMEOUT_PRECHECK = 30
 _TIMEOUT_ACTION = 60
+_TIMEOUT_WAIT_MARGIN = 30
 
 
 class LockHeldError(Exception):
@@ -993,7 +994,7 @@ class LiveExecutor(Executor):
             )
             argv += ["--pid", str(self._scenario_pid)]
             try:
-                result = self._run_json(argv, step.timeout_seconds)
+                result = self._run_json(argv, step.timeout_seconds + _TIMEOUT_WAIT_MARGIN)
             except Exception as exc:  # noqa: BLE001
                 return {"error": f"window wait failed: {exc}"}
             if (result.get("operation") != "wait" or result.get("error")

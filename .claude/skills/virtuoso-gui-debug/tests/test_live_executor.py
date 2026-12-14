@@ -1045,7 +1045,7 @@ class TestWindowWaitFastPath(unittest.TestCase):
                 timeout_seconds=120,
             )
             self.assertIsNone(ex.execute(step, 1))
-            self.assertEqual(runner.timeouts[-1], 120)
+            self.assertGreater(runner.timeouts[-1], 120)
             self.assertEqual(len(runner.argvs), 3)
             argv = runner.argvs[-1]
             self.assertEqual(argv[1:4], ["window", "action-x11", "--window-id"])

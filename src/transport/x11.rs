@@ -2962,11 +2962,10 @@ fn wait_snapshot(
     let display = env.display.as_deref().unwrap_or_default();
     let cmd = build_helper_cmd_list_windows(helper, display, env.xauthority.as_deref());
     let mut req = CommandRequest::new(cmd, deadline);
-    let remaining = deadline.remaining();
-    if remaining.is_zero() {
+    if deadline.is_expired() {
         return Err(VirtuosoError::Timeout(0));
     }
-    req.timeout = Some(remaining);
+    req.timeout = Some(Duration::from_secs(deadline.remaining_secs()));
     let out = runner.run_command(&req)?;
     if !out.success && !helper_exited_no_dialogs(&out, out.stdout.trim().is_empty()) {
         return Err(VirtuosoError::Execution("X11 wait probe failed".into()));
@@ -3004,7 +3003,11 @@ fn wait_for_window_pattern(
         if deadline.is_expired() {
             break;
         }
-        let fresh = wait_snapshot(runner, helper, env, deadline)?;
+        let fresh = match wait_snapshot(runner, helper, env, deadline) {
+            Ok(fresh) => fresh,
+            Err(VirtuosoError::Timeout(_)) => break,
+            Err(e) => return Err(e),
+        };
         if matches(&fresh) {
             return Ok(!deadline.is_expired());
         }
@@ -4532,6 +4535,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingTransport {
         commands: std::sync::Mutex<Vec<String>>,
+        timeouts: std::sync::Mutex<Vec<Option<Duration>>>,
         responses: std::sync::Mutex<Vec<CommandResult>>,
         /// Payloads handed out by `download_file` — the fetched artifact.
         downloads: std::sync::Mutex<Vec<Vec<u8>>>,
@@ -4573,6 +4577,7 @@ mod tests {
         ) -> std::result::Result<CommandResult, crate::transport::contract::TransportError>
         {
             self.commands.lock().unwrap().push(req.command.clone());
+            self.timeouts.lock().unwrap().push(req.timeout);
             let responses = &mut self.responses.lock().unwrap();
             if responses.is_empty() {
                 return Ok(CommandResult {
@@ -5402,6 +5407,44 @@ mod tests {
         .unwrap();
         assert!(matched);
         assert_eq!(transport.commands.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn wait_expires_without_matching_rather_than_erroring() {
+        let transport = RecordingTransport::new();
+        let env = X11Env {
+            display: Some(":0".into()),
+            xauthority: None,
+        };
+        let matched = wait_for_window_pattern(
+            &transport,
+            "/tmp/helper.py",
+            &env,
+            "NoSuchWindow",
+            Some(123),
+            Deadline::from_now(Duration::from_millis(300)),
+            &[],
+        )
+        .unwrap();
+        assert!(!matched);
+        for timeout in transport.timeouts.lock().unwrap().iter() {
+            assert!(timeout.map_or(true, |d| d >= Duration::from_secs(1)));
+        }
+    }
+
+    #[test]
+    fn wait_probe_budget_never_truncates_to_zero_seconds() {
+        let transport = RecordingTransport::new();
+        let env = X11Env {
+            display: Some(":0".into()),
+            xauthority: None,
+        };
+        let deadline = Deadline::from_now(Duration::from_millis(700));
+        let _ = wait_snapshot(&transport, "/tmp/helper.py", &env, deadline).unwrap();
+        assert_eq!(
+            transport.timeouts.lock().unwrap()[0],
+            Some(Duration::from_secs(1))
+        );
     }
 
     #[test]
