@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -9,6 +10,30 @@ import sys
 _COUNTS = {"instances", "nets", "terminals", "shapes"}
 _FIND = {"net": "dbFindNetByName", "instance": "dbFindAnyInstByName"}
 _NAME = r'"([^"\\\x00-\x1f]+)"'
+
+
+class BatchError(ValueError):
+    """A typed diagnostic for the JSON CLI and Python callers."""
+
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
+def _check_exit(proc):
+    if not proc.returncode:
+        return
+    # Rust writes traces before its single-line CliError on stderr.
+    lines = proc.stderr.rstrip().rsplit("\n", 1)
+    try:
+        detail = json.loads(lines[-1])
+    except ValueError:
+        detail = {}
+    if isinstance(detail, dict):
+        code, message = detail.get("error"), detail.get("message")
+        if isinstance(code, str) and isinstance(message, str):
+            raise BatchError(code, message[:1024])
+    raise BatchError("vcli_failed", lines[-1][:1024] or f"vcli exited {proc.returncode}")
 
 
 def _term(key):
@@ -32,11 +57,20 @@ def read_batch(session, cellview, queries, *, timeout=30):
     reads = " ".join(f"car(errset({term} nil))" for term in terms.values())
     code = ("let((cv) cv = geGetEditCellView() when(cv "
             f"list(cv~>libName cv~>cellName cv~>viewName {reads})))")
-    proc = subprocess.run(
-        ["vcli", "--session", session, "--format", "json", "skill", "exec",
-         "-", "--readonly", "--timeout", str(timeout)],
-        input=code, text=True, capture_output=True, timeout=timeout + 2, check=True,
-    )
+    # vcli gives VB_SESSION priority over --session. Pin both in the child.
+    # Leave room for Rust's socket grace and process startup independently.
+    socket_grace = min(2, timeout // 2)
+    process_grace = 3
+    try:
+        proc = subprocess.run(
+            ["vcli", "--session", session, "--format", "json", "skill", "exec",
+             "-", "--readonly", "--timeout", str(timeout)],
+            input=code, text=True, capture_output=True, env=dict(os.environ, VB_SESSION=session),
+            timeout=timeout + socket_grace + process_grace,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BatchError("process_timeout", f"vcli exceeded {exc.timeout}s") from exc
+    _check_exit(proc)
     reply = json.loads(proc.stdout)
     if not isinstance(reply, dict) or reply.get("status") != "success" or reply.get("errors"):
         raise ValueError("Bridge query failed")
@@ -70,6 +104,9 @@ def main():
     args = parser.parse_args()
     try:
         rows = read_batch(args.session, args.cellview, args.queries, timeout=args.timeout)
+    except BatchError as exc:
+        print(json.dumps({"status": "error", "error": str(exc), "error_code": exc.code}))
+        return 2
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         print(json.dumps({"status": "error", "error": str(exc)}))
         return 2

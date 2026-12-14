@@ -135,6 +135,61 @@ def maestro_smoke(vcli):
                     assert json.loads(stdout)["mode"] == "r", stdout
 
 
+def bridge_batch_smoke(vcli):
+    """Exercise the Python runner, real vcli and one loopback Bridge."""
+    skill = Path(__file__).resolve().parents[1] / ".agents/skills/virtuoso-gui-debug"
+    with tempfile.TemporaryDirectory() as directory, socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(6)
+        port = listener.getsockname()[1]
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("VB_", "VCLI_"))}
+        env.update(HOME=directory, VB_HOME=directory, VB_CACHE_DIR=directory,
+                   VB_SESSION="wrong", VCLI_CAPABILITY="admin", VB_REMOTE_HOST="localhost",
+                   PATH=f"{vcli.parent}{os.pathsep}{os.environ['PATH']}")
+        sessions = Path(directory) / "virtuoso_bridge/sessions"
+        sessions.mkdir(parents=True)
+        session = dict(id="fixture", port=port, pid=os.getpid(), host="localhost",
+                       user=env.get("USER", ""), created="2026-01-01")
+        (sessions / "fixture.json").write_text(json.dumps(session))
+        cmd = [sys.executable, "-m", "vgui_runner.bridge_batch", "--session", "fixture",
+               "--cellview", "lib", "cell", "layout"]
+        options = dict(cwd=skill, text=True, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        keys = [f"net:N{i}" for i in range(32)]
+        with subprocess.Popen(cmd + keys, **options) as child:
+            client, _ = listener.accept()
+            with client:
+                client.settimeout(5)
+                request = json.load(client.makefile("r"))
+                assert request["skill"].count("dbFindNetByName(") == 32, request
+                client.sendall(b'\x02("lib" "cell" "layout" nil' + b' 1' * 31 + b')')
+            stdout, stderr = child.communicate(timeout=7)
+            assert child.returncode == 1, (stdout, stderr)
+            rows = json.loads(stdout)["results"]
+            assert [row["query"] for row in rows] == keys
+            assert rows[0]["error"] == "read_failed" and all(r["value"] for r in rows[1:])
+
+        with subprocess.Popen(cmd + ["--timeout", "1", "nets"], **options) as child:
+            client, _ = listener.accept()
+            with client:
+                client.settimeout(5)
+                assert json.load(client.makefile("r"))["timeout"] == 1
+                stdout, stderr = child.communicate(timeout=7)  # Hold the socket open.
+            assert child.returncode == 2 and json.loads(stdout)["error_code"] == "timeout", (stdout, stderr)
+
+        rejected = subprocess.run(cmd + ["net:evalstring"], timeout=7, **options)
+        assert rejected.returncode == 2, rejected
+        assert "evalstring" in json.loads(rejected.stdout)["error"], rejected
+        listener.setblocking(False)
+        try:
+            extra, _ = listener.accept()
+        except BlockingIOError:
+            return
+        extra.close()
+        raise AssertionError("unexpected extra Bridge request")
+
+
 if __name__ == "__main__":
     main()
     maestro_smoke(Path(sys.argv[1]).resolve())
+    bridge_batch_smoke(Path(sys.argv[1]).resolve())
