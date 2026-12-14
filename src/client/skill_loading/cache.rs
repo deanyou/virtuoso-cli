@@ -1,6 +1,6 @@
 use super::*;
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::io::{Read, Write};
 
 fn command(digest: &str, name: &str, file: Option<&str>) -> String {
     let mut args = vec![
@@ -35,10 +35,13 @@ pub(super) fn stage(transport: &dyn RemoteTransport, local: &Path, name: &str) -
             "invalid cached SKILL filename".into(),
         ));
     }
+    if !local.metadata()?.is_file() {
+        return Err(VirtuosoError::Config("not a regular file".into()));
+    }
     let dir = tempfile::tempdir()?;
     let source = dir.path().join(name);
-    std::fs::copy(local, &source)?;
-    let mut input = std::fs::File::open(&source)?;
+    let mut input = std::fs::File::open(local)?;
+    let mut snapshot = std::fs::File::create(&source)?;
     let mut hash = Sha256::new();
     let mut buf = [0; 16384];
     loop {
@@ -46,8 +49,10 @@ pub(super) fn stage(transport: &dyn RemoteTransport, local: &Path, name: &str) -
         if n == 0 {
             break;
         }
+        snapshot.write_all(&buf[..n])?;
         hash.update(&buf[..n]);
     }
+    drop(snapshot);
     let digest = hex::encode(hash.finalize());
     let response = run(transport, command(&digest, name, None))?;
     let (state, directory) = response
@@ -63,11 +68,25 @@ pub(super) fn stage(transport: &dyn RemoteTransport, local: &Path, name: &str) -
         .ok_or_else(|| VirtuosoError::Ssh("invalid SKILL cache receipt".into()))?;
     let file = format!("{directory}/{name}");
     if state == "miss" {
-        transport.upload_file(&UploadFileRequest::untimed(&source, &file))?;
-        if run(transport, command(&digest, name, Some(&file)))? != "published" {
-            return Err(VirtuosoError::Ssh(
-                "unconfirmed SKILL cache publication".into(),
-            ));
+        let publish = || -> Result<()> {
+            transport.upload_file(&UploadFileRequest::untimed(&source, &file))?;
+            if run(transport, command(&digest, name, Some(&file)))? != "published" {
+                return Err(VirtuosoError::Ssh(
+                    "unconfirmed SKILL cache publication".into(),
+                ));
+            }
+            Ok(())
+        };
+        if let Err(err) = publish() {
+            // Only remove this attempt's file and empty staging directory.
+            // A disconnected transport may also fail cleanup. Keep the first error.
+            let cleanup = format!(
+                "rm -f -- {} && rmdir -- {}",
+                shell_quote(&file),
+                shell_quote(directory)
+            );
+            let _ = run(transport, cleanup);
+            return Err(err);
         }
     }
     Ok(file)
@@ -90,6 +109,7 @@ mod tests {
         home: tempfile::TempDir,
         uploads: AtomicUsize,
         corrupt: bool,
+        interrupt: bool,
     }
     impl Host {
         fn new() -> Self {
@@ -100,6 +120,7 @@ mod tests {
                     .unwrap(),
                 uploads: AtomicUsize::new(0),
                 corrupt: false,
+                interrupt: false,
             }
         }
     }
@@ -122,6 +143,10 @@ mod tests {
         }
         fn upload_file(&self, req: &UploadFileRequest) -> T<()> {
             self.uploads.fetch_add(1, Ordering::SeqCst);
+            if self.interrupt {
+                fs::write(&req.remote, b"partial").unwrap();
+                return Err(TransportError::LocalIo("upload interrupted".into()));
+            }
             if self.corrupt {
                 fs::write(&req.remote, b"truncated").unwrap()
             } else {
@@ -185,7 +210,11 @@ mod tests {
         fs::remove_file(&cache).unwrap();
         host.corrupt = true;
         assert!(stage(&host, &source, "probe.il").is_err());
+        host.interrupt = true;
+        let err = stage(&host, &source, "name with ' quote.il").unwrap_err();
+        assert!(err.to_string().contains("upload interrupted"));
         assert_eq!(fs::read_dir(cache).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(host.home.path()).unwrap().count(), 2);
     }
 
     #[test]

@@ -15,15 +15,18 @@ matches() {
 if [ "$#" -eq 2 ]; then
     dir=$(mktemp -d "${TMPDIR:-/tmp}/vcli-skill-XXXXXXXXXX")
     file=$dir/$name
+    trap 'rm -f -- "$file"; rmdir -- "$dir"' EXIT
     if [ -f "$blob" ] && [ ! -L "$blob" ]; then
         cp -- "$blob" "$file"
         if matches "$file"; then
             printf 'hit %s\n' "$dir"
+            trap - EXIT
             exit 0
         fi
         rm -f -- "$file"
     fi
     printf 'miss %s\n' "$dir"
+    trap - EXIT
 else
     file=$3
     matches "$file" || exit 13
