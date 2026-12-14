@@ -139,6 +139,10 @@ impl StdoutEvalChannel {
     }
 }
 
+fn callback_deadline(seconds: u64) -> Option<Instant> {
+    Instant::now().checked_add(Duration::from_secs(seconds))
+}
+
 impl EvalChannel for StdoutEvalChannel {
     fn submit(&mut self, skill: &str) -> io::Result<()> {
         let _ = std::fs::remove_file(self.data_file());
@@ -152,7 +156,8 @@ impl EvalChannel for StdoutEvalChannel {
     }
 
     fn wait_for_callback(&mut self, timeout_secs: u64) -> io::Result<Option<Vec<u8>>> {
-        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let deadline = callback_deadline(timeout_secs)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout out of range"))?;
         let done = self.done_file();
         let data_path = self.data_file();
         let mut initial = [1, 2, 3, 4].into_iter();
@@ -236,6 +241,13 @@ pub fn handle_request(
         let msg = channel_state::hung_message(stuck);
         eprintln!("[virtuoso-daemon] refusing request on a hung channel: {msg}");
         return nak_frame(&msg);
+    }
+
+    // Reject impossible waits before delivery. Once submitted, a timeout
+    // must poison the channel because the evaluation may still be running.
+    if timeout == 0 || callback_deadline(timeout).is_none() {
+        ERRORS.fetch_add(1, Ordering::Relaxed);
+        return nak_frame("invalid callback timeout: use a positive, representable duration");
     }
 
     let started_at_unix = unix_now();
@@ -520,6 +532,24 @@ mod tests {
 
     fn payload(frame: &[u8]) -> String {
         String::from_utf8_lossy(&frame[1..]).into_owned()
+    }
+
+    #[test]
+    fn invalid_timeout_does_not_submit_or_poison_the_channel() {
+        let mut channel = FakeChannel::answering(vec![0x02, b'2']);
+        let mut state = ChannelState::new();
+        for timeout in [0, u64::MAX] {
+            let mut req = request("never_sent()");
+            req.timeout = Some(timeout);
+            let frame = handle_request(&mut channel, &mut state, &req, 0);
+            assert_eq!(frame[0], NAK);
+            assert!(payload(&frame).contains("invalid callback timeout"));
+            assert!(channel.delivered().is_empty());
+            assert!(!state.is_hung());
+        }
+        let frame = handle_request(&mut channel, &mut state, &request("1+1"), 0);
+        assert_eq!(frame, vec![0x02, b'2']);
+        assert_eq!(channel.delivered(), vec!["1+1"]);
     }
 
     #[test]

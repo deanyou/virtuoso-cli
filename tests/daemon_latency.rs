@@ -40,6 +40,7 @@ fn timeout_does_not_consume_a_late_completion() {
     assert!(!ch.done_file().exists());
     assert!(!ch.data_file().exists());
 }
+
 #[test]
 fn marker_before_data_retries_until_readable() {
     let dir = tempfile::tempdir().unwrap();
@@ -48,7 +49,9 @@ fn marker_before_data_retries_until_readable() {
     let data = ch.data_file();
     let producer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(13));
-        std::fs::write(data, b"late").unwrap();
+        let tmp = data.with_extension("tmp");
+        std::fs::write(&tmp, b"late").unwrap();
+        std::fs::rename(tmp, data).unwrap();
     });
     assert_eq!(ch.wait_for_callback(1).unwrap().unwrap(), b"late");
     producer.join().unwrap();
