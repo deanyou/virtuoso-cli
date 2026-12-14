@@ -243,8 +243,6 @@ pub fn handle_request(
         return nak_frame(&msg);
     }
 
-    // Reject impossible waits before delivery. Once submitted, a timeout
-    // must poison the channel because the evaluation may still be running.
     if timeout == 0 || callback_deadline(timeout).is_none() {
         ERRORS.fetch_add(1, Ordering::Relaxed);
         return nak_frame("invalid callback timeout: use a positive, representable duration");
