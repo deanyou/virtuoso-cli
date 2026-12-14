@@ -11,41 +11,46 @@ pub(crate) fn matching<T>(
     if limit == 0 {
         return Ok(result);
     }
-    let end = input.seek(SeekFrom::End(0))?;
-    let mut pos = end;
-    let mut buf = [0; BLOCK];
-    let mut reversed = Vec::new();
+    let mut pos = input.seek(SeekFrom::End(0))?;
+    let mut buf = vec![0; BLOCK];
+    let mut start = buf.len();
+    let mut stop = start;
     let mut terminated = false;
-    let mut emit = |bytes: &mut Vec<u8>, crlf: bool| -> io::Result<bool> {
-        bytes.reverse();
-        if crlf && bytes.last() == Some(&b'\r') {
-            bytes.pop();
-        }
+    let mut emit = |bytes: &[u8], crlf: bool| -> io::Result<bool> {
         let line = std::str::from_utf8(bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let line = if crlf {
+            line.strip_suffix('\r').unwrap_or(line)
+        } else {
+            line
+        };
         if let Some(item) = select(line) {
             result.push(item);
         }
-        bytes.clear();
         Ok(result.len() == limit)
     };
     'scan: while pos > 0 {
         let len = pos.min(BLOCK as u64) as usize;
         pos -= len as u64;
+        let carry = stop - start;
+        if carry + len > buf.len() {
+            buf.resize(buf.len() * 2, 0);
+        }
+        let split = buf.len() - carry;
+        buf.copy_within(start..stop, split);
+        start = split - len;
+        stop = buf.len();
         input.seek(SeekFrom::Start(pos))?;
-        input.read_exact(&mut buf[..len])?;
-        for (i, &byte) in buf[..len].iter().enumerate().rev() {
-            if byte == b'\n' {
-                if pos + i as u64 + 1 != end && emit(&mut reversed, terminated)? {
-                    break 'scan;
-                }
-                terminated = true;
-            } else {
-                reversed.push(byte);
+        input.read_exact(&mut buf[start..split])?;
+        for i in (start..split).rev().filter(|&i| buf[i] == b'\n') {
+            if (terminated || i + 1 < stop) && emit(&buf[i + 1..stop], terminated)? {
+                break 'scan;
             }
+            terminated = true;
+            stop = i;
         }
         if pos == 0 {
-            emit(&mut reversed, terminated)?;
+            emit(&buf[start..stop], terminated)?;
         }
     }
     result.reverse();
@@ -60,7 +65,8 @@ mod tests {
     #[test]
     fn matches_str_lines_across_boundaries() {
         let long = format!("first\n中{}\r\nend", "a".repeat(BLOCK - 6));
-        for text in ["", "\n", "\n\n", "a\r\nb\r", "a\n\nb\n", &long] {
+        let huge = format!("a\n{}\r\n\nb", "中".repeat(BLOCK * 4));
+        for text in ["", "\n", "\n\n", "a\r\nb\r", "a\n\nb\n", &long, &huge] {
             for n in 0..6 {
                 let actual = matching(Cursor::new(text), n, |s| Some(s.to_owned())).unwrap();
                 let mut expected: Vec<_> = text.lines().rev().take(n).collect();
@@ -70,12 +76,36 @@ mod tests {
         }
     }
 
+    struct Counted<'a> {
+        input: Cursor<&'a [u8]>,
+        bytes: usize,
+    }
+
+    impl Read for Counted<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.input.read(buf)?;
+            self.bytes += n;
+            Ok(n)
+        }
+    }
+
+    impl Seek for Counted<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.input.seek(pos)
+        }
+    }
+
     #[test]
     fn filtering_precedes_limit_and_skips_unread_prefix() {
         let text = format!("{}\nx1\ny\nx2\nx3\ny\n", "z".repeat(10 * BLOCK));
-        let mut input = Cursor::new(text.as_bytes());
+        let mut input = Counted {
+            input: Cursor::new(text.as_bytes()),
+            bytes: 0,
+        };
+        matching(&mut input, 0, |_| Some(())).unwrap();
+        assert_eq!(input.bytes, 0);
         let result = matching(&mut input, 2, |s| s.strip_prefix('x').map(str::to_owned)).unwrap();
         assert_eq!(result, ["2", "3"]);
-        assert_eq!(input.position(), text.len() as u64);
+        assert_eq!(input.bytes, BLOCK);
     }
 }

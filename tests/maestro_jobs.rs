@@ -334,15 +334,46 @@ fn save_never_leaves_the_record_missing() {
     );
 }
 
-
 #[test]
 fn local_log_tail_matches_lines_in_cli_order() {
-    let home = tempfile::tempdir().unwrap(); let root = home.path();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
     let store = MaestroJobStore::with_dir(root.join("virtuoso_bridge/maestro/jobs")).unwrap();
-    let mut job = MaestroJob::new("logs".into(), None, None); job.run_dir = Some(root.display().to_string()); store.save(&job).unwrap();
-    let psf = root.join("psf"); std::fs::create_dir(&psf).unwrap();
-    for text in ["", "\n", "a\r\nb\n\n", "a\nb\r", &format!("header\n{}\r\n\n末行", "中文".repeat(9000))] {
+    let mut job = MaestroJob::new("logs".into(), None, None);
+    job.run_dir = Some(root.display().to_string());
+    store.save(&job).unwrap();
+    let psf = root.join("psf");
+    std::fs::create_dir(&psf).unwrap();
+    for text in [
+        "",
+        "\n",
+        "a\r\nb\n\n",
+        "a\nb\r",
+        &format!("header\n{}\r\n\n末行", "中文".repeat(9000)),
+    ] {
         std::fs::write(psf.join("spectre.out"), text).unwrap();
-        for n in [0, 1, 2, 3, 100] { let out=std::process::Command::new(env!("CARGO_BIN_EXE_vcli")).env("VB_CACHE_DIR",root).env("VB_HOME",root).args(["maestro","job","logs","--job-id",&job.job_id,"--tail",&n.to_string(),"--format","json"]).output().unwrap(); assert!(out.status.success()); let v:serde_json::Value=serde_json::from_slice(&out.stdout).unwrap(); let mut e:Vec<_>=text.lines().rev().take(n).collect(); e.reverse(); assert_eq!(v["tail_lines"],serde_json::json!(e)); }
+        for n in [0, 1, 2, 3, 100] {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_vcli"))
+                .env("VB_CACHE_DIR", root)
+                .env("VB_HOME", root)
+                .args([
+                    "maestro",
+                    "job",
+                    "logs",
+                    "--job-id",
+                    &job.job_id,
+                    "--tail",
+                    &n.to_string(),
+                    "--format",
+                    "json",
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let mut expected: Vec<_> = text.lines().rev().take(n).collect();
+            expected.reverse();
+            assert_eq!(v["tail_lines"], serde_json::json!(expected));
+        }
     }
 }
