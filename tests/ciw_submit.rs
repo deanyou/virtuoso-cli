@@ -75,7 +75,6 @@ esac
         }
         let log = fs::read_to_string(root.join("events")).unwrap();
         if fail == "budget" {
-            // 600 ms settling + 300 ms typing + 100 ms reserve leaves no margin.
             assert!(!out.status.success());
             assert!(log.is_empty(), "{log}");
             continue;

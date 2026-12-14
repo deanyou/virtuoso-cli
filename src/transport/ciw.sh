@@ -1,14 +1,11 @@
 set -eu
 wid=$1
 pid=$2
-# Linux uptime is monotonic and avoids spawning a process for each check.
-# Use the system monotonic clock on hosts without procfs (e.g. macOS).
 clock_ms() {
     if [ -r /proc/uptime ]; then
         read -r uptime idle < /proc/uptime || exit 16
         seconds=${uptime%.*}
         fraction=${uptime#*.}
-        # procfs prints centiseconds. Prefix 1 to avoid octal parsing.
         now=$((seconds * 1000 + (1${fraction} - 100) * 10))
     else
         now=$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC \
@@ -21,7 +18,6 @@ budget() {
 }
 clock_ms
 deadline=$((now + $4 * 1000))
-# Reserve 10 ms per printable ASCII byte, plus 100 ms for the final checks.
 typing_ms=$((10 * ${#3} + 100))
 budget "$((typing_ms + 600))"
 identity() {
