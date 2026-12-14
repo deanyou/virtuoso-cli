@@ -68,6 +68,27 @@ class SnapshotTests(unittest.TestCase):
             if result.ok:
                 self.assertEqual(result.to_trace_details()["observed"], expected)
 
+    def test_wrong_cellview_keeps_observed_counts(self):
+        check = {"predicate": "cellview_counts",
+                 "expected": {"nets": 2, "net_exists": {"key": True}}}
+        Step._check_verifier(check, "s")
+        step = make_step(verifier=check)
+        self.assertIsNone(self.executor.precheck(make_scenario()))
+        self.runner.script.append(res(stdout=json.dumps({
+            "status": "success", "output": '("myLib" "otherCell" "schematic" 2 1)'})))
+        result = self.executor.verify(step, 1)
+        self.assertEqual(result.status, VerifyStatus.FAILED)
+        self.assertEqual(result.reason_code, "cellview_mismatch")
+        details = result.to_trace_details()
+        self.assertEqual(details["observed"], {"nets": 2, "net_exists": {"key": True}})
+
+    def test_net_name_colliding_with_secret_key_stays_visible(self):
+        from vgui_runner.verifier_result import _redact
+        self.assertEqual(
+            _redact({"net_exists": {"key": False, "token": True}}),
+            {"net_exists": {"key": False, "token": True}},
+        )
+
     def test_bad_net_checks_do_not_launch(self):
         for nets in [{}, {"a": 1}, {'a")': True}, {"a\nb": False},
                      {str(i): True for i in range(17)}]:

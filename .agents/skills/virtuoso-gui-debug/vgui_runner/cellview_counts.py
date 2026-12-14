@@ -58,14 +58,14 @@ def verify_counts(step, attempt, cellview, query):
     if not match:
         return result(VerifyStatus.UNAVAILABLE, "invalid_snapshot")
     values = match.groups()
-    if values[:3] != (cellview.lib, cellview.cell, cellview.view):
-        return result(VerifyStatus.FAILED, "cellview_mismatch")
     counts = dict(zip(fields, map(int, values[3:])))
     if names:
         flags = values[3 + len(fields):]
         counts["net_exists"] = dict(zip(names, (flag == "1" for flag in flags)))
-        if counts["net_exists"] != expected["net_exists"]:
-            return result(VerifyStatus.FAILED, "net_mismatch", counts)
+    if values[:3] != (cellview.lib, cellview.cell, cellview.view):
+        return result(VerifyStatus.FAILED, "cellview_mismatch", counts)
+    if names and counts["net_exists"] != expected["net_exists"]:
+        return result(VerifyStatus.FAILED, "net_mismatch", counts)
     if counts != expected:
         return result(VerifyStatus.FAILED, "count_mismatch", counts)
     return result(VerifyStatus.PASSED, counts=counts)

@@ -5428,7 +5428,7 @@ mod tests {
         .unwrap();
         assert!(!matched);
         for timeout in transport.timeouts.lock().unwrap().iter() {
-            assert!(timeout.map_or(true, |d| d >= Duration::from_secs(1)));
+            assert!(timeout.is_none_or(|d| d >= Duration::from_secs(1)));
         }
     }
 
