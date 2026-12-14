@@ -59,10 +59,13 @@ impl Bridge {
     }
 
     fn run(&self, capability: &str, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_vcli"))
-            .env_clear()
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vcli"));
+        cmd.env_clear();
+        // Winsock needs SystemRoot to locate its providers even on loopback.
+        #[cfg(windows)]
+        cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+        cmd.env("VB_HOME", self.dir.path())
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("VB_HOME", self.dir.path())
             .env("VB_REMOTE_HOST", "localhost")
             .env("VB_PORT", self.port.to_string())
             .env("VCLI_CAPABILITY", capability)
@@ -245,8 +248,11 @@ fn cell_counts_read_identity_and_counts_together() {
         .unwrap();
     assert_eq!(req.matches("length(cv~>").count(), 4);
     assert_eq!(req.matches("geGetEditCellView()").count(), 1);
+    // An explicit schematic target takes priority over the ambient editor.
+    assert!(req.contains("when(probe cv = RB_SCH_CV)"), "{req}");
     assert!(bridge.requests.try_recv().is_err());
 }
+
 #[test]
 fn cell_counts_fail_closed_and_plain_info_stays_small() {
     for response in [
@@ -255,10 +261,14 @@ fn cell_counts_fail_closed_and_plain_info_stays_small() {
         b"\x15failed",
     ] {
         let bridge = Bridge::new(response);
-        assert!(!bridge
-            .run("cell", &["cell", "info", "--counts"])
-            .status
-            .success());
+        let out = bridge.run("cell", &["cell", "info", "--counts"]);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("execution_failed"),
+            "{out:?}"
+        );
+        assert!(bridge.requests.try_recv().is_ok(), "{out:?}");
+        assert!(bridge.requests.try_recv().is_err());
     }
     let bridge = Bridge::new(b"\x02(\"demo\" \"inv\" \"schematic\")");
     let out = bridge.run("cell", &["cell", "info"]);
