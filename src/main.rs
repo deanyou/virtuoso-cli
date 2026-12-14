@@ -773,10 +773,7 @@ enum CellCmd {
         discard: bool,
     },
 
-    /// Get info about the currently open cellview
-    ///
-    /// A live schematic target (RB_SCH_CV) takes priority over the current
-    /// editor window, both with and without --counts.
+    /// Get cellview info (live RB_SCH_CV takes priority over the current editor)
     Info {
         #[arg(
             long,

@@ -61,7 +61,6 @@ impl Bridge {
     fn run(&self, capability: &str, args: &[&str]) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vcli"));
         cmd.env_clear();
-        // Winsock needs SystemRoot to locate its providers even on loopback.
         #[cfg(windows)]
         cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
         cmd.env("VB_HOME", self.dir.path())
@@ -248,7 +247,6 @@ fn cell_counts_read_identity_and_counts_together() {
         .unwrap();
     assert_eq!(req.matches("length(cv~>").count(), 4);
     assert_eq!(req.matches("geGetEditCellView()").count(), 1);
-    // An explicit schematic target takes priority over the ambient editor.
     assert!(req.contains("when(probe cv = RB_SCH_CV)"), "{req}");
     assert!(bridge.requests.try_recv().is_err());
 }
