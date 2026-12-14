@@ -96,10 +96,8 @@ def cmd_validate(scenario_path: Path) -> int:
         return 2
 
 
-def build_executor(executor_name, session_id, vcli_path, ssh_host, output_dir, fake_outcomes_path, window_id=None, use_direct=True, batch_ciw=False):
+def build_executor(executor_name, session_id, vcli_path, ssh_host, output_dir, fake_outcomes_path, window_id=None, use_direct=True, **live_options):
     """Construct the executor named by --executor. Returns (executor, error)."""
-    if batch_ciw and (executor_name != "live" or not use_direct):
-        return None, {"status": "error", "error": "--batch-ciw requires live direct mode"}
     if executor_name == "fake":
         if fake_outcomes_path is not None:
             try:
@@ -136,7 +134,7 @@ def build_executor(executor_name, session_id, vcli_path, ssh_host, output_dir, f
                 session_id=session_id,
                 output_dir=output_dir,
                 window_id=window_id,
-                use_direct=use_direct, batch_ciw=batch_ciw,
+                use_direct=use_direct, **live_options,
             )
             return executor, None
         except (CommandError, ValueError) as e:
@@ -165,11 +163,11 @@ def build_executor(executor_name, session_id, vcli_path, ssh_host, output_dir, f
 def cmd_run(scenario_path: Path, output_dir: Path, executor_name: str,
             session_id=None, vcli_path=None, ssh_host=None,
             fake_outcomes_path: Path = None, window_id: str = None,
-            use_direct: bool = True, batch_ciw: bool = False) -> int:
+            use_direct: bool = True, **live_options) -> int:
     """Run a scenario. Returns 0 on pass, 1 on fail, 2 on error."""
     executor, err = build_executor(
         executor_name, session_id, vcli_path, ssh_host, output_dir, fake_outcomes_path,
-        window_id=window_id, use_direct=use_direct, batch_ciw=batch_ciw,
+        window_id=window_id, use_direct=use_direct, **live_options,
     )
     if executor is None:
         emit_json(err)
@@ -261,6 +259,9 @@ def main() -> int:
         if args.command == "validate":
             return cmd_validate(args.scenario)
         elif args.command == "run":
+            if args.batch_ciw and (args.executor != "live" or not args.use_direct):
+                emit_json({"status": "error", "error": "--batch-ciw requires live direct mode"})
+                return 2
             if args.fake_outcomes is not None and args.executor != "fake":
                 emit_json({
                     "status": "error",
