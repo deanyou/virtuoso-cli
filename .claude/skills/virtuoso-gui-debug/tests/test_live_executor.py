@@ -96,10 +96,12 @@ class FakeRunner:
     def __init__(self, script=None):
         self.script = list(script or [])
         self.argvs = []
+        self.timeouts = []
         self.lock_paths = []
 
     def run(self, argv, timeout_seconds):
         self.argvs.append(list(argv))
+        self.timeouts.append(timeout_seconds)
         if self.script:
             item = self.script.pop(0)
         else:
@@ -984,29 +986,73 @@ class TestSingleSnapshot(unittest.TestCase):
 
 
 class TestWindowWaitFastPath(unittest.TestCase):
+    # Also compared against a serialized action_x11 result by Rust tests.
+    fixture = Path(__file__).resolve().parents[4] / "tests" / "x11_wait.json"
+    reply = json.loads(fixture.read_text(encoding="utf-8"))
+
+    def test_wait_rejects_foreign_or_incomplete_result(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = FakeRunner([res(stdout=SESSIONS_OK), res(stdout=WINDOWS_ONE)])
+            ex = make_executor(runner, tmp, window_id=WINDOW_ID)
+            self.addCleanup(ex.close)
+            self.assertIsNone(ex.precheck(make_scenario()))
+            step = make_step(operation="WINDOW_WAIT",
+                             arguments={"window_title": "Virtuoso", "state": "visible"})
+            for invalid in ({"status": "success"}, dict(self.reply, pid=PID + 1),
+                            dict(self.reply, display=":1"), dict(self.reply, operation="key"),
+                            dict(self.reply, window_id="0x1")):
+                runner.script.append(res(stdout=json.dumps(invalid)))
+                self.assertIn("error", ex.execute(step, 1))
+
+    def test_hidden_wait_tracks_dialog_not_anchor(self):
+        import tempfile
+        from unittest.mock import patch
+        data = json.loads(WINDOWS_ONE)
+        dialog = dict(data["windows"][0], dismiss_id="0x22", window_id="0x22", title="Save As")
+        data["windows"].append(dialog)
+        data["count"] = 2
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = FakeRunner([res(stdout=SESSIONS_OK), res(stdout=WINDOWS_ONE)])
+            ex = make_executor(runner, tmp, window_id=WINDOW_ID)
+            self.addCleanup(ex.close)
+            self.assertIsNone(ex.precheck(make_scenario()))
+            step = make_step(operation="WINDOW_WAIT",
+                             arguments={"window_title": "Save", "state": "hidden"})
+            runner.script.append(res(stdout=json.dumps(data)))
+            dialog["pid"] = None
+            runner.script.append(res(stdout=json.dumps(data)))
+            dialog["pid"] = PID + 1
+            runner.script.append(res(stdout=json.dumps(data)))
+            with patch("vgui_runner.live_executor.time.sleep") as sleep:
+                self.assertIsNone(ex.execute(step, 1))
+                self.assertEqual(sleep.call_count, 2)
+
+
     def test_visible_title_wait_uses_one_rust_poll(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             runner = FakeRunner([
                 res(stdout=SESSIONS_OK),
                 res(stdout=WINDOWS_ONE),
-                res(stdout=json.dumps({"wait_succeeded": True})),
+                res(stdout=json.dumps(self.reply)),
             ])
             ex = make_executor(runner, tmp, window_id=WINDOW_ID)
             self.assertIsNone(ex.precheck(make_scenario()))
             step = make_step(
                 operation="WINDOW_WAIT",
                 arguments={"window_title": "Virtuoso", "state": "visible"},
-                timeout_seconds=7,
+                timeout_seconds=120,
             )
             self.assertIsNone(ex.execute(step, 1))
+            self.assertEqual(runner.timeouts[-1], 120)
             self.assertEqual(len(runner.argvs), 3)
             argv = runner.argvs[-1]
             self.assertEqual(argv[1:4], ["window", "action-x11", "--window-id"])
             self.assertIn("--operation", argv)
             self.assertEqual(argv[argv.index("--operation") + 1], "wait")
             self.assertEqual(argv[argv.index("--text") + 1], "Virtuoso")
-            self.assertEqual(argv[argv.index("--timeout") + 1], "7")
+            self.assertEqual(argv[argv.index("--timeout") + 1], "120")
 
     def test_visible_title_wait_reports_timeout(self):
         import tempfile
@@ -1014,7 +1060,7 @@ class TestWindowWaitFastPath(unittest.TestCase):
             runner = FakeRunner([
                 res(stdout=SESSIONS_OK),
                 res(stdout=WINDOWS_ONE),
-                res(stdout=json.dumps({"wait_succeeded": False})),
+                res(stdout=json.dumps(dict(self.reply, status="failure"))),
             ])
             ex = make_executor(runner, tmp, window_id=WINDOW_ID)
             self.assertIsNone(ex.precheck(make_scenario()))

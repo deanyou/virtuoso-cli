@@ -14,7 +14,7 @@
 use crate::config::Config;
 use crate::error::{Result, VirtuosoError};
 use crate::transport::contract::{
-    CommandRequest, CommandResult, RemoteTransport, UploadTextRequest,
+    CommandRequest, CommandResult, Deadline, RemoteTransport, UploadTextRequest,
 };
 use include_dir::{include_dir, Dir};
 use serde::{Deserialize, Serialize};
@@ -1545,11 +1545,25 @@ fn action_x11_cached(
         });
     }
 
+    let wait_deadline = if *operation == X11Operation::Wait {
+        let end = start
+            .checked_add(Duration::from_secs(*timeout_secs))
+            .ok_or_else(|| VirtuosoError::Config("wait timeout too large".into()))?;
+        Some(Deadline(end))
+    } else {
+        None
+    };
     let (helper, env, windows, display_prefix) = if let Some(ctx) = cached {
+        // A batch's initial snapshot predates the actions that may open/close a dialog.
+        let windows = if let Some(deadline) = wait_deadline {
+            wait_snapshot(runner, &ctx.helper, &ctx.env, deadline)?
+        } else {
+            ctx.windows.clone()
+        };
         (
             ctx.helper.clone(),
             ctx.env.clone(),
-            ctx.windows.clone(),
+            windows,
             ctx.display_prefix.clone(),
         )
     } else {
@@ -1562,14 +1576,16 @@ fn action_x11_cached(
             .ok_or_else(|| VirtuosoError::Config(format!("DISPLAY '{display}' not found")))?
             .clone();
 
-        let cmd = build_helper_cmd_list_windows(&helper, display, env.xauthority.as_deref());
-        let out = runner.run_command(&CommandRequest::with_exec_timeout(
-            &cmd,
-            Duration::from_secs(*timeout_secs),
-        ))?;
-
-        let windows = parse_window_list(&out.stdout, display, env.xauthority.as_ref());
-
+        let windows = if let Some(deadline) = wait_deadline {
+            wait_snapshot(runner, &helper, &env, deadline)?
+        } else {
+            let cmd = build_helper_cmd_list_windows(&helper, display, env.xauthority.as_deref());
+            let out = runner.run_command(&CommandRequest::with_exec_timeout(
+                &cmd,
+                Duration::from_secs(*timeout_secs),
+            ))?;
+            parse_window_list(&out.stdout, display, env.xauthority.as_ref())
+        };
         let display_prefix = build_display_prefix(display, env.xauthority.as_deref());
         (helper, env, windows, display_prefix)
     };
@@ -1587,6 +1603,12 @@ fn action_x11_cached(
             })
             .collect();
         match matched.len() {
+            0 if wait_deadline.is_some() => {
+                // A title-only fallback cannot prove the anchor belongs to the requested PID.
+                return Err(VirtuosoError::NotFound(format!(
+                    "wait anchor '{wid}' not found for PID={pid_desc} DISPLAY={display}"
+                )));
+            }
             0 => {
                 let verify_cmd = format!(
                     "{}xdotool getwindowname {}",
@@ -1736,21 +1758,20 @@ fn action_x11_cached(
                 return Err(e);
             }
         }
-    } else if operation == X11Operation::Wait {
-        let pattern = text.ok_or_else(|| {
+    } else if let Some(deadline) = wait_deadline {
+        let pattern = text.filter(|s| !s.is_empty()).ok_or_else(|| {
             VirtuosoError::Config("wait operation requires --text window-title pattern".into())
         })?;
-        let (matched, outs) = wait_for_window_pattern(
+        wait_succeeded = wait_for_window_pattern(
             runner,
             &helper,
-            display,
-            env.xauthority.as_deref(),
+            &env,
             pattern,
-            Duration::from_secs(*timeout_secs),
+            resolved.pid,
+            deadline,
             &windows,
         )?;
-        wait_succeeded = matched;
-        (outs, None)
+        (Vec::new(), None)
     } else if operation == X11Operation::DragRel {
         let cmds = build_xdotool_actions(&resolved, operation, *x, *y, *button, *text)?;
         let mut outs = Vec::with_capacity(cmds.len());
@@ -2276,6 +2297,16 @@ pub fn action_x11_batch(
                 .get(display)
                 .expect("context built for all unique displays");
             match action_x11_cached(runner, client_id, user, &inputs, Some(ctx)) {
+                Ok(result) if result.status != "success" => {
+                    failed += 1;
+                    results.push(BatchActionResult {
+                        index: i,
+                        operation: action.operation.clone(),
+                        status: "failure".into(),
+                        duration_ms: op_start.elapsed().as_millis() as u64,
+                        error: Some("X11 action did not succeed".into()),
+                    });
+                }
                 Ok(_) => {
                     succeeded += 1;
                     results.push(BatchActionResult {
@@ -2921,45 +2952,65 @@ fn build_helper_cmd_list_windows(
     s
 }
 
-/// Poll `--list-windows` until a window whose title contains `pattern` appears,
-/// or until `timeout` elapses (default 30s via the caller).
-///
-/// `initial` is the snapshot already fetched by the caller (polled once before
-/// the first refresh). Returns `(matched, helper_outputs)` — `matched` drives
-/// the action's success status, since a helper exit 0 alone does not mean the
-/// window appeared.
+/// Share one deadline across all probes; never retain previous command output.
+fn wait_snapshot(
+    runner: &dyn RemoteTransport,
+    helper: &str,
+    env: &X11Env,
+    deadline: Deadline,
+) -> Result<Vec<WindowInfo>> {
+    let display = env.display.as_deref().unwrap_or_default();
+    let cmd = build_helper_cmd_list_windows(helper, display, env.xauthority.as_deref());
+    let mut req = CommandRequest::new(cmd, deadline);
+    let remaining = deadline.remaining();
+    if remaining.is_zero() {
+        return Err(VirtuosoError::Timeout(0));
+    }
+    req.timeout = Some(remaining);
+    let out = runner.run_command(&req)?;
+    if !out.success && !helper_exited_no_dialogs(&out, out.stdout.trim().is_empty()) {
+        return Err(VirtuosoError::Execution("X11 wait probe failed".into()));
+    }
+    Ok(parse_window_list(
+        &out.stdout,
+        display,
+        env.xauthority.as_ref(),
+    ))
+}
+
 fn wait_for_window_pattern(
     runner: &dyn RemoteTransport,
     helper: &str,
-    display: &str,
-    xauthority: Option<&str>,
+    env: &X11Env,
     pattern: &str,
-    timeout: Duration,
+    pid: Option<u32>,
+    deadline: Deadline,
     initial: &[WindowInfo],
-) -> Result<(bool, Vec<CommandResult>)> {
-    let deadline = std::time::Instant::now() + timeout;
-    let mut matched = initial.iter().any(|w| w.title.contains(pattern));
-    let mut outs = Vec::new();
-    let poll_interval = Duration::from_millis(500);
-    while !matched {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        std::thread::sleep(remaining.min(poll_interval));
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        let cmd = build_helper_cmd_list_windows(helper, display, xauthority);
-        let out = runner.run_command(&CommandRequest::with_exec_timeout(
-            &cmd,
-            Duration::from_secs(30),
-        ))?;
-        let fresh = parse_window_list(&out.stdout, display, xauthority.map(String::from).as_ref());
-        outs.push(out);
-        matched = fresh.iter().any(|w| w.title.contains(pattern));
+) -> Result<bool> {
+    let matches = |windows: &[WindowInfo]| {
+        windows.iter().any(|w| {
+            w.visible
+                && w.display == env.display
+                && pid_matches(pid, w.pid)
+                && w.title.contains(pattern)
+        })
+    };
+    if matches(initial) {
+        return Ok(!deadline.is_expired());
     }
-    Ok((matched, outs))
+    let mut delay = Duration::from_millis(50);
+    while !deadline.is_expired() {
+        std::thread::sleep(deadline.remaining().min(delay));
+        if deadline.is_expired() {
+            break;
+        }
+        let fresh = wait_snapshot(runner, helper, env, deadline)?;
+        if matches(&fresh) {
+            return Ok(!deadline.is_expired());
+        }
+        delay = (delay * 2).min(Duration::from_millis(500));
+    }
+    Ok(false)
 }
 
 /// Build `python3 <helper> <display> --dismiss-window <id> --action <a>` command.
@@ -5294,63 +5345,84 @@ mod tests {
     }
 
     #[test]
-    fn wait_for_window_pattern_initial_snapshot_matches() {
+    fn wait_json_matches_runner_contract() {
         let transport = RecordingTransport::new();
-        let initial = parse_window_list(
-            &wait_win_json("0x100", "Schematic Editor bandgap"),
-            ":0",
-            None,
-        );
-        let (matched, outs) = wait_for_window_pattern(
-            &transport,
-            "/tmp/helper.py",
-            ":0",
-            None,
-            "Schematic",
-            Duration::from_secs(1),
-            &initial,
-        )
-        .expect("wait should succeed");
-        assert!(matched, "initial snapshot already matches");
-        assert!(outs.is_empty(), "no polling needed when initial matches");
+        transport.enqueue_response(mk_result("", "", 0));
+        let mut anchor = parse_window_list(&wait_win_json("0x2e01f16", "Virtuoso"), ":0", None);
+        anchor[0].pid = Some(45173);
+        let line = serde_json::to_string(&anchor[0]).unwrap();
+        transport.enqueue_response(mk_result(&line, "", 0));
+        let inputs = ActionX11Inputs {
+            window_id: "0x2e01f16",
+            pid: Some(45173),
+            display: ":0",
+            operation: X11Operation::Wait,
+            x: None,
+            y: None,
+            button: None,
+            text: Some("Virtuoso"),
+            output_dir: None,
+            timeout_secs: 5,
+            direct: false,
+        };
+        let mut result = action_x11(&transport, "client1", Some("user1"), &inputs).unwrap();
+        result.duration_ms = 0;
+        let expected: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/x11_wait.json")).unwrap();
+        assert_eq!(serde_json::to_value(result).unwrap(), expected);
+        assert_eq!(transport.commands.lock().unwrap().len(), 2);
     }
 
     #[test]
-    fn wait_for_window_pattern_matches_after_poll() {
+    fn wait_ignores_hidden_and_foreign_windows_until_valid_poll() {
         let transport = RecordingTransport::new();
-        transport.enqueue_response(mk_result(&wait_win_json("0x100", "CIW Log"), "", 0));
-        transport.enqueue_response(mk_result(&wait_win_json("0x200", "Dialog: Save As"), "", 0));
-        let initial = parse_window_list("", ":0", None);
-        let (matched, outs) = wait_for_window_pattern(
+        let env = X11Env {
+            display: Some(":0".into()),
+            xauthority: None,
+        };
+        let line = wait_win_json("0x200", "Dialog: Save As");
+        let mut hidden = parse_window_list(&line, ":0", None);
+        hidden[0].visible = false;
+        hidden.extend(parse_window_list(&line, ":1", None));
+        let mut foreign = hidden[0].clone();
+        foreign.visible = true;
+        foreign.pid = Some(456);
+        let wrong = serde_json::to_string(&foreign).unwrap();
+        transport.enqueue_response(mk_result(&wrong, "", 0));
+        transport.enqueue_response(mk_result(&line, "", 0));
+        let matched = wait_for_window_pattern(
             &transport,
             "/tmp/helper.py",
-            ":0",
-            None,
+            &env,
             "Save As",
-            Duration::from_secs(5),
-            &initial,
+            Some(123),
+            Deadline::from_now(Duration::from_secs(5)),
+            &hidden,
         )
-        .expect("wait should succeed");
-        assert!(matched, "poll should observe the matching window");
-        assert_eq!(outs.len(), 2, "two polling rounds expected");
+        .unwrap();
+        assert!(matched);
+        assert_eq!(transport.commands.lock().unwrap().len(), 2);
     }
 
     #[test]
     fn wait_for_window_pattern_timeout_returns_unmatched() {
         let transport = RecordingTransport::new();
-        transport.enqueue_response(mk_result(&wait_win_json("0x100", "CIW Log"), "", 0));
-        let initial = parse_window_list("", ":0", None);
-        let (matched, _outs) = wait_for_window_pattern(
+        let env = X11Env {
+            display: Some(":0".into()),
+            xauthority: None,
+        };
+        let matched = wait_for_window_pattern(
             &transport,
             "/tmp/helper.py",
-            ":0",
-            None,
+            &env,
             "NoSuchWindow",
-            Duration::from_millis(50),
-            &initial,
+            Some(123),
+            Deadline::from_now(Duration::from_millis(10)),
+            &[],
         )
-        .expect("wait should return without error");
-        assert!(!matched, "timeout with no match must report unmatched");
+        .unwrap();
+        assert!(!matched);
+        assert!(transport.commands.lock().unwrap().is_empty());
     }
 
     #[test]

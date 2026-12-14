@@ -940,7 +940,8 @@ class LiveExecutor(Executor):
         # assignments; complex expressions may need longer (use step timeout).
         _time.sleep(1.5)
 
-    def _observed_visibility(self, data: Dict[str, Any]) -> Optional[bool]:
+    def _observed_visibility(self, data: Dict[str, Any],
+                             title: Optional[str] = None) -> Optional[bool]:
         windows = data.get("windows")
         if (data.get("status", "success") != "success" or data.get("error")
                 or data.get("display") != self._scenario_display
@@ -954,8 +955,22 @@ class LiveExecutor(Executor):
             wid = window.get("dismiss_id") or window.get("window_id")
             if not isinstance(wid, str) or not wid:
                 return None
-            if wid == self.window_id:
-                if (found or window.get("pid") not in (self._scenario_pid, None, 0)
+            if title:
+                # A dialog can have a different id from the bound main window.
+                if not isinstance(window.get("title"), str):
+                    return None
+                if title not in window["title"]:
+                    continue
+                if ((window.get("display") or data["display"]) != self._scenario_display
+                        or not isinstance(window.get("visible"), bool)):
+                    return None
+                if window["visible"]:
+                    pid = window.get("pid")
+                    if type(pid) is not int or pid <= 0:
+                        return None
+                    visible = visible or pid == self._scenario_pid
+            elif wid == self.window_id:
+                if (found or window.get("pid") != self._scenario_pid
                         or (window.get("display") or data["display"]) != self._scenario_display
                         or not isinstance(window.get("visible"), bool)):
                     return None
@@ -976,13 +991,18 @@ class LiveExecutor(Executor):
                 "--text", step.arguments["window_title"],
                 "--timeout", str(step.timeout_seconds),
             )
-            if self._scenario_pid and self._scenario_pid > 0:
-                argv += ["--pid", str(self._scenario_pid)]
+            argv += ["--pid", str(self._scenario_pid)]
             try:
-                result = self._run_json(argv, min(step.timeout_seconds, _TIMEOUT_ACTION))
+                result = self._run_json(argv, step.timeout_seconds)
             except Exception as exc:  # noqa: BLE001
                 return {"error": f"window wait failed: {exc}"}
-            if result.get("wait_succeeded") is True:
+            if (result.get("operation") != "wait" or result.get("error")
+                    or result.get("display") != self._scenario_display
+                    or result.get("pid") != self._scenario_pid
+                    or result.get("window_id") != self.window_id
+                    or result.get("status") not in ("success", "failure")):
+                return {"error": "invalid or mismatched window wait response"}
+            if result["status"] == "success":
                 return None
             return {"error": f"window did not become visible within {step.timeout_seconds}s"}
 
@@ -1002,7 +1022,7 @@ class LiveExecutor(Executor):
                 )
             except Exception:
                 data = {}
-            visible = self._observed_visibility(data)
+            visible = self._observed_visibility(data, step.arguments.get("window_title"))
             if visible is (state == "visible") and time.monotonic() < deadline:
                 return None
             time.sleep(max(0, min(delay, deadline - time.monotonic())))

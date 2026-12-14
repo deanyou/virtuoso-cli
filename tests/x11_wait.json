@@ -1,0 +1,9 @@
+{
+  "status": "success",
+  "operation": "wait",
+  "window_id": "0x2e01f16",
+  "pid": 45173,
+  "display": ":0",
+  "duration_ms": 0,
+  "details": "pattern: \"Virtuoso\", matched: true"
+}
