@@ -78,8 +78,6 @@ pub(super) fn stage(transport: &dyn RemoteTransport, local: &Path, name: &str) -
             Ok(())
         };
         if let Err(err) = publish() {
-            // Only remove this attempt's file and empty staging directory.
-            // A disconnected transport may also fail cleanup. Keep the first error.
             let cleanup = format!(
                 "rm -f -- {} && rmdir -- {}",
                 shell_quote(&file),
