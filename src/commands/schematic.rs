@@ -7,7 +7,6 @@ use crate::client::schematic_ops::SchematicOps;
 use crate::error::{Result, VirtuosoError};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tempfile;
 
 /// Cadence symbol orientation. Exactly the 8 values SKILL accepts.
 #[derive(Debug, Clone, Copy, Deserialize, clap::ValueEnum)]
@@ -321,12 +320,18 @@ pub struct SpecPin {
 }
 
 fn placement_expression(inst: &SpecInstance) -> Result<String> {
-    let (lib, cell) = inst.master.split_once('/').ok_or_else(|| {
-        VirtuosoError::Config(format!(
+    let Some((lib, cell)) = inst.master.split_once('/') else {
+        return Err(VirtuosoError::Config(format!(
             "Instance {} master '{}' must be lib/cell",
             inst.name, inst.master
-        ))
-    })?;
+        )));
+    };
+    if lib.trim().is_empty() || cell.trim().is_empty() || cell.contains('/') {
+        return Err(VirtuosoError::Config(format!(
+            "Invalid master '{}'",
+            inst.master
+        )));
+    }
     let ops = SchematicOps;
     let create = ops.create_instance(
         lib,
@@ -339,13 +344,62 @@ fn placement_expression(inst: &SpecInstance) -> Result<String> {
     Ok(ops.bind_created(&create, &inst.name, &inst.params))
 }
 
+fn connection_assignments(spec: &SchematicSpec) -> Result<Vec<(String, String, String)>> {
+    let mut seen = HashMap::new();
+    let mut assignments = Vec::new();
+    let pairs = spec
+        .connections
+        .iter()
+        .flat_map(|c| [(&c.from, &c.net), (&c.to, &c.net)]);
+    let globals = spec
+        .globals
+        .iter()
+        .flat_map(|g| g.insts.iter().map(move |pin| (pin, &g.net)));
+    for (endpoint, net) in pairs.chain(globals) {
+        let Some((inst, term)) = endpoint.split_once(':') else {
+            return Err(VirtuosoError::Config(format!("Bad endpoint '{endpoint}'")));
+        };
+        if inst.trim().is_empty() || term.trim().is_empty() || net.trim().is_empty() {
+            return Err(VirtuosoError::Config(format!(
+                "Invalid assignment '{endpoint}' to '{net}'"
+            )));
+        }
+        if let Some(previous) = seen.insert(endpoint, net) {
+            if previous != net {
+                return Err(VirtuosoError::Config(format!(
+                    "Conflicting nets for {endpoint}: {previous} and {net}"
+                )));
+            }
+            continue;
+        }
+        assignments.push((inst.to_owned(), term.to_owned(), net.clone()));
+    }
+    Ok(assignments)
+}
+
 pub fn build(spec_path: &str) -> Result<Value> {
     let spec_str = fs::read_to_string(spec_path)
         .map_err(|e| VirtuosoError::Config(format!("Cannot read spec file {spec_path}: {e}")))?;
     let spec: SchematicSpec = serde_json::from_str(&spec_str)
         .map_err(|e| VirtuosoError::Config(format!("Invalid spec JSON: {e}")))?;
 
+    let placement = spec
+        .instances
+        .iter()
+        .map(placement_expression)
+        .collect::<Result<Vec<_>>>()?;
+    let assignments = connection_assignments(&spec)?;
     let client = VirtuosoClient::from_env()?;
+    let mut ed = SchematicEditor::new(&client);
+    for p in &spec.pins {
+        ed.add_pin(
+            &p.net,
+            &p.pin_type,
+            (p.x, p.y),
+            p.orient.as_deref(),
+            p.sigtype.as_deref(),
+        )?;
+    }
 
     let open_skill =
         client
@@ -359,11 +413,6 @@ pub fn build(spec_path: &str) -> Result<Value> {
         )));
     }
 
-    let placement = spec
-        .instances
-        .iter()
-        .map(placement_expression)
-        .collect::<Result<Vec<_>>>()?;
     let r = client.execute_operations(&placement)?;
     if !r.skill_ok() {
         return Err(VirtuosoError::Execution(format!(
@@ -372,101 +421,31 @@ pub fn build(spec_path: &str) -> Result<Value> {
         )));
     }
 
-    if !spec.connections.is_empty() || !spec.globals.is_empty() {
-        let mut assignments: Vec<(String, String, String)> = Vec::new();
-        for c in &spec.connections {
-            let (i1, t1) = c.from.split_once(':').ok_or_else(|| {
-                VirtuosoError::Config(format!("Bad from '{}' in connection", c.from))
-            })?;
-            let (i2, t2) = c
-                .to
-                .split_once(':')
-                .ok_or_else(|| VirtuosoError::Config(format!("Bad to '{}' in connection", c.to)))?;
-            assignments.push((i1.into(), t1.into(), c.net.clone()));
-            assignments.push((i2.into(), t2.into(), c.net.clone()));
-        }
-        for g in &spec.globals {
-            for inst_term in &g.insts {
-                let (inst, term) = inst_term.split_once(':').ok_or_else(|| {
-                    VirtuosoError::Config(format!("Bad global '{}' in {}", inst_term, g.net))
-                })?;
-                assignments.push((inst.into(), term.into(), g.net.clone()));
-            }
-        }
-
-        let helper_file = tempfile::Builder::new()
-            .prefix("rb_schematic_helper_")
-            .suffix(".il")
-            .tempfile()
-            .map_err(|e| VirtuosoError::Config(format!("Cannot create temp helper: {e}")))?;
-        let helper_path = helper_file.path();
-        fs::write(
-            helper_path,
-            include_str!("../../resources/rb_connect_terminal.il"),
-        )
-        .map_err(|e| VirtuosoError::Config(format!("Cannot write helper: {e}")))?;
-        let r = client.execute_skill(
-            &format!(
-                r#"load("{path}")"#,
-                path = crate::client::bridge::escape_skill_string(&helper_path.to_string_lossy())
-            ),
-            None,
-        )?;
-        if !r.skill_ok() {
-            return Err(VirtuosoError::Execution(format!(
-                "Failed to load connection helper: {}",
-                r.output
-            )));
-        }
-
-        let script = SchematicOps::connection_script(&assignments);
+    if !assignments.is_empty() {
         let script_file = tempfile::Builder::new()
             .prefix("rb_schematic_conn_")
             .suffix(".il")
-            .tempfile()
-            .map_err(|e| VirtuosoError::Config(format!("Cannot create temp script: {e}")))?;
-        let script_path = script_file.path();
-        fs::write(script_path, script)
-            .map_err(|e| VirtuosoError::Config(format!("Cannot write script: {e}")))?;
-        let r = client.execute_skill(
-            &format!(
-                r#"load("{path}")"#,
-                path = crate::client::bridge::escape_skill_string(&script_path.to_string_lossy())
-            ),
-            None,
-        )?;
-        if !r.skill_ok() {
-            return Err(VirtuosoError::Execution(format!(
-                "Failed to create connections: {}",
-                r.output
-            )));
-        }
+            .tempfile()?;
+        let helper = include_str!("../../resources/rb_connect_terminal.il");
+        let script = SchematicOps::connection_script(&assignments);
+        fs::write(script_file.path(), format!("{helper}\n{script}\n"))?;
+        let path = script_file
+            .path()
+            .to_str()
+            .ok_or_else(|| VirtuosoError::Config("SKILL path must be UTF-8".into()))?;
+        client.load_il(path, false)?;
     }
 
     if !spec.pins.is_empty() {
-        let mut ed = SchematicEditor::new(&client);
-        for p in &spec.pins {
-            ed.add_pin(
-                &p.net,
-                &p.pin_type,
-                (p.x, p.y),
-                p.orient.as_deref(),
-                p.sigtype.as_deref(),
-            )?;
-        }
-        let r = ed.execute()?;
-        if !r.skill_ok() {
-            return Err(VirtuosoError::Execution(format!(
-                "Failed to create pins: {}",
-                r.output
-            )));
-        }
+        ed.execute()?.ok_or_exec("Create pins")?;
     }
 
-    let save_skill = client.schematic.save();
-    client.execute_skill(&save_skill, None)?;
-    let check_skill = client.schematic.check();
-    let r = client.execute_skill(&check_skill, None)?;
+    client
+        .execute_skill(&client.schematic.save(), None)?
+        .ok_or_exec("Save schematic")?;
+    let r = client
+        .execute_skill(&client.schematic.check(), None)?
+        .ok_or_exec("Check schematic")?;
 
     Ok(json!({
         "status": "success",
@@ -611,6 +590,39 @@ mod build_tests {
         assert!(SchematicOps
             .set_instance_param("M1", "w", "1u")
             .contains("cv~>instances"));
+    }
+
+    #[test]
+    fn validate_connections_before_open_and_coalesce_fanout() {
+        let mut spec: SchematicSpec = serde_json::from_value(json!({
+            "target": {"lib": "lib", "cell": "test"},
+            "connections": [
+                {"net": "a", "from": "M1:D", "to": "M2:G"},
+                {"net": "a", "from": "M1:D", "to": "M3:G<1:0>"}
+            ],
+            "globals": [{"net": "a", "insts": ["M2:G"]}]
+        }))
+        .unwrap();
+        let rows = connection_assignments(&spec).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].1, "G<1:0>");
+        spec.globals[0].net = "b".into();
+        assert!(connection_assignments(&spec).is_err());
+        for invalid in ["M4", "M4:", ":G", "M4: "] {
+            spec.globals[0].insts[0] = invalid.into();
+            assert!(connection_assignments(&spec).is_err());
+        }
+    }
+
+    #[test]
+    fn failed_stub_does_not_report_success_or_leave_unlabelled_wires() {
+        let helper = include_str!("../../resources/rb_connect_terminal.il");
+        assert!(helper.contains("unless(wires"));
+        assert!(helper.contains("schCreateWireLabel(cv car(wires)"));
+        assert!(helper.contains("unwindProtect("));
+        assert!(helper.contains("unless(labelId"));
+        assert!(helper.contains("foreach(wire wires dbDeleteObject(wire))"));
+        assert!(!helper.contains("dbAddFigToFigGroup"));
     }
 
     #[test]
