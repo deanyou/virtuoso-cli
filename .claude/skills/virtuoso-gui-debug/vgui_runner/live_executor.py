@@ -125,6 +125,10 @@ def _sanitize_error(err: Dict[str, Any], step: Optional[Step] = None) -> Dict[st
     return json.loads(text)
 
 
+class _UnconfirmedSubmission(RuntimeError):
+    """The CIW might have received input. Never replay it automatically."""
+
+
 class LiveExecutor(Executor):
     """Executor that drives the real ``vcli`` CLI through a command runner.
 
@@ -481,6 +485,8 @@ class LiveExecutor(Executor):
             if step.operation == Operation.RECOVER:
                 return None
             return {"error": f"unsupported operation: {step.operation.value}"}
+        except _UnconfirmedSubmission as exc:
+            return {"error": str(exc), "result_uncertain": True}
         except Exception as exc:  # noqa: BLE001
             return _sanitize_error({"error": str(exc)}, step)
 
@@ -880,12 +886,12 @@ class LiveExecutor(Executor):
                 try:
                     receipt = self._run_json(argv, step.timeout_seconds)
                 except Exception:
-                    raise RuntimeError("CIW submission unconfirmed; do not replay") from None
+                    raise _UnconfirmedSubmission("CIW submission unconfirmed; do not replay") from None
                 if (receipt.get("status") != "success" or receipt.get("submitted") is not True
                         or receipt.get("window_id") != self.window_id
                         or receipt.get("pid") != self._scenario_pid
                         or receipt.get("operation") != "ciw-submit"):
-                    raise RuntimeError("invalid CIW receipt; do not replay")
+                    raise _UnconfirmedSubmission("invalid CIW receipt; do not replay")
                 time.sleep(1.5)
                 return
             self._ciw_input(text, delay_ms=delay_ms, clear_first=clear_first)

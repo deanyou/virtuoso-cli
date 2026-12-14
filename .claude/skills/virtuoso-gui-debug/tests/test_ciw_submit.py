@@ -8,6 +8,7 @@ from tests.test_live_executor import (
     PID, WINDOW_ID, FakeRunner, SESSIONS_OK, WINDOWS_ONE,
     make_executor, make_step, make_scenario, res,
 )
+from vgui_runner.engine import Runner
 from vgui_runner.model import Operation
 
 
@@ -42,8 +43,23 @@ class BatchCIW(unittest.TestCase):
             self.runner.script.append(reply)
             error = self.ex.execute(self.step, 1)
             self.assertIn("error", error)
+            self.assertIs(error["result_uncertain"], True)
             self.assertNotIn("secretValue", str(error))
             self.assertEqual(len(self.runner.argvs), before + 1)
+
+    def test_lost_receipt_requires_manual_recovery(self):
+        step = make_step(operation=Operation.CIW_INPUT, arguments={"text": "x=1"}, max_retries=2)
+        self.runner.script.append(res(timed_out=True))
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("vgui_runner.engine.load_calibration", return_value=None), \
+                patch("vgui_runner.engine.__file__", str(Path(tmp) / "runner" / "engine.py")), \
+                patch.object(self.ex, "precheck", return_value=None), \
+                patch.object(self.ex, "baseline", return_value=None):
+            out = Path(tmp) / "run"
+            summary = Runner(self.ex).run(make_scenario(steps=[step]), out)
+            self.assertEqual(summary.error_code, "MANUAL_INTERVENTION_REQUIRED")
+            self.assertIn("non_idempotent_uncertain", (out / "agent-actions.jsonl").read_text())
+        self.assertEqual(len(self.runner.argvs), 3)
 
     def test_no_direct_no_execution(self):
         self.ex._use_direct = False

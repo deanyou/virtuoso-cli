@@ -22,3 +22,11 @@ A submission receipt only confirms xdotool success. Verify a distinct
 postcondition such as a fresh variable value with ciw_eval. Do not use
 sensitive text on command lines. On timeout or a lost receipt, inspect the
 CIW and design state manually. Never automatically resubmit the expression.
+
+Before activating the window, the helper requires more than 600 ms for
+settling plus 10 ms per ASCII character and 100 ms for final checks.
+It rechecks the remaining budget before each input action using Linux
+/proc/uptime, or Perl Time::HiRes CLOCK_MONOTONIC on other hosts. If the
+clock is unavailable the operation fails before activation. The outer
+transport timeout also includes startup overhead. A missing or invalid
+receipt sets result_uncertain and requests manual recovery.

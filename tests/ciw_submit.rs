@@ -23,6 +23,7 @@ esac
     fs::set_permissions(tool, fs::Permissions::from_mode(0o700)).unwrap();
     let expression = "printf(\"don't $(echo expand)\")";
     for fail in [
+        "budget",
         "windowactivate",
         "getwindowgeometry",
         "click",
@@ -51,11 +52,19 @@ esac
                 "--window-id",
                 "0x2a",
                 "--timeout",
-                if fail == "slow" { "2" } else { "15" },
+                match fail {
+                    "budget" => "1",
+                    "slow" => "2",
+                    _ => "15",
+                },
                 "--display",
                 ":0",
                 "--text",
-                expression,
+                if fail == "budget" {
+                    "123456789012345678901234567890"
+                } else {
+                    expression
+                },
                 "--format",
                 "json",
             ])
@@ -65,6 +74,12 @@ esac
             std::thread::sleep(std::time::Duration::from_millis(1200));
         }
         let log = fs::read_to_string(root.join("events")).unwrap();
+        if fail == "budget" {
+            // 600 ms settling + 300 ms typing + 100 ms reserve leaves no margin.
+            assert!(!out.status.success());
+            assert!(log.is_empty(), "{log}");
+            continue;
+        }
         assert!(!log.is_empty(), "{fail}: {out:?}");
         assert_eq!(
             out.status.success(),
