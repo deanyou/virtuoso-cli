@@ -167,7 +167,10 @@ impl SKILLFinder {
         mode: SearchMode,
         limit: usize,
         desc: bool,
+        suggest: bool,
     ) -> std::io::Result<()> {
+        #[cfg(not(unix))]
+        let _ = suggest;
         if !dir.exists() {
             return self.load(dir);
         }
@@ -180,7 +183,7 @@ impl SKILLFinder {
                     return self.load(dir);
                 };
                 self.indexed_total = Some(total);
-                if !entries.is_empty() {
+                if !suggest || !entries.is_empty() {
                     self.source_dir = Some(dir);
                     self.entries = entries;
                     self.loaded = true;
@@ -753,7 +756,7 @@ mod tests {
                 for limit in [0, 1, 2, 3, 50, usize::MAX] {
                     let mut streamed = SKILLFinder::new();
                     streamed
-                        .load_query(dir.path().to_owned(), query, mode, limit, desc)
+                        .load_query(dir.path().to_owned(), query, mode, limit, desc, false)
                         .unwrap();
                     let expected = full.search(query, mode, limit, desc);
                     assert_eq!(

@@ -29,6 +29,11 @@ fn exact_index_handles_duplicates_misses_mutation_and_damage() {
         r#"("abc" "last" "text") ("foobar" "more" "other")"#,
     )
     .unwrap();
+    let absent = ["skill", "find", "foo", "--mode", "exact"];
+    for _ in 0..2 {
+        assert_eq!(invoke(root, &absent)["count"], 0);
+        assert!(!root.join("cache/virtuoso_bridge/finder-search-v1").exists());
+    }
     let exact = ["skill", "find", "abc", "--mode", "exact"];
     let cold = invoke(root, &exact);
     assert_eq!(cold["count"], 3);

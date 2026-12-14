@@ -245,6 +245,7 @@ fn load_finder(
     mode: SearchMode,
     limit: usize,
     desc: bool,
+    suggest: bool,
 ) -> Result<SKILLFinder> {
     let mut finder = SKILLFinder::new();
 
@@ -260,11 +261,11 @@ fn load_finder(
         }
 
         let dir = crate::skill_finder::resolve_cache(&host, &target, ssh_key, cshrc)?;
-        finder.load_query(dir, query, mode, limit, desc)?;
+        finder.load_query(dir, query, mode, limit, desc, suggest)?;
     } else {
         if let Some(dir) = find_skill_finder_dir(cfg)? {
             finder
-                .load_query(dir, query, mode, limit, desc)
+                .load_query(dir, query, mode, limit, desc, suggest)
                 .map_err(|e| {
                     VirtuosoError::Config(format!("failed to load SKILL Finder: {}", e))
                 })?;
@@ -303,6 +304,7 @@ pub fn find(
         search_mode,
         limit,
         include_desc,
+        false,
     )?;
 
     let results: Vec<_> = finder
@@ -353,7 +355,15 @@ pub fn info(ctx: &crate::context::CommandContext, func_name: &str) -> Result<Val
         return Err(VirtuosoError::Config("function name is required".into()));
     }
 
-    let finder = load_finder(ctx.config(), false, func_name, SearchMode::Exact, 1, false)?;
+    let finder = load_finder(
+        ctx.config(),
+        false,
+        func_name,
+        SearchMode::Exact,
+        1,
+        false,
+        true,
+    )?;
 
     if let Some(e) = finder
         .search(func_name, SearchMode::Exact, 1, false)

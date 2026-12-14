@@ -1,5 +1,5 @@
 use super::{
-    parser::{self, parse_fnd_content, SkillEntry},
+    parser::{self, SkillEntry},
     SearchMode,
 };
 use sha2::{Digest, Sha256};
@@ -40,15 +40,6 @@ fn snapshot(dir: &Path) -> io::Result<(Vec<PathBuf>, [u8; 32])> {
     Ok((files, hash.finalize().into()))
 }
 
-fn parse(path: &Path) -> io::Result<Vec<SkillEntry>> {
-    let content = fs::read_to_string(path)?;
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown");
-    Ok(parse_fnd_content(&content, name))
-}
-
 fn candidates(
     path: &Path,
     stamp: &[u8; 32],
@@ -73,12 +64,17 @@ fn candidates(
             continue;
         }
         last = Some(id);
-        entries.extend(
-            parse(files.get(id)?)
-                .ok()?
-                .into_iter()
-                .filter(|e| e.name == query),
-        );
+        let file = files.get(id)?;
+        let content = fs::read_to_string(file).ok()?;
+        let name = file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown");
+        parser::visit_fields(&content, |fields| {
+            if fields[0] == query {
+                entries.push(parser::owned(fields, name));
+            }
+        });
     }
     Some((entries, rows.len() / 12))
 }
