@@ -174,7 +174,7 @@ def bridge_batch_smoke(vcli):
             with client:
                 client.settimeout(5)
                 assert json.load(client.makefile("r"))["timeout"] == 1
-                stdout, stderr = child.communicate(timeout=7)  # Hold the socket open.
+                stdout, stderr = child.communicate(timeout=7)
             assert child.returncode == 2 and json.loads(stdout)["error_code"] == "timeout", (stdout, stderr)
 
         rejected = subprocess.run(cmd + ["net:evalstring"], timeout=7, **options)
