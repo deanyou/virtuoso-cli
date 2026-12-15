@@ -136,6 +136,9 @@ jobs:
           name: release-linux-x86_64
           path: dist
 
+      - name: Restore the executable bit
+        run: chmod +x dist/*
+
       - name: Start the shipped binaries on a glibc 2.34 system
         env:
           TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
@@ -163,6 +166,9 @@ jobs:
           pattern: release-*
           merge-multiple: true
           path: dist
+
+      - name: Restore the executable bit
+        run: chmod +x dist/*
 
       - uses: softprops/action-gh-release@v3
         with:
