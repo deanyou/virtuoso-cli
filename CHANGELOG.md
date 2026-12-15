@@ -4,6 +4,37 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.3.8] - 2026-12-15
+
+Release engineering only. No CLI, bridge or protocol behaviour changed: the
+1.3.8 binaries carry the 1.3.7 code and the same 1.3.7 release notes. What
+changed is where the Linux binaries are built and what they link against, so
+that they install and run on the hosts this project is actually used on.
+
+### Fixed
+
+- **The Linux x86_64 binaries require glibc 2.34, not 2.39** (`#172` and the
+  1.3.8 release workflow): they were built on a runner whose glibc is 2.39, so
+  they failed to start on RHEL 9 and on any older distribution with
+  `GLIBC_2.39 not found`. They are now built against a glibc 2.34 sysroot,
+  which is the RHEL 9 baseline.
+- **The Linux aarch64 daemon is published again.** 1.3.7 shipped without that
+  asset, because the release job's cross target was installed into a
+  different toolchain than the one the build used, so the job failed before
+  it could upload. The daemon is now cross-built as a static musl binary, the
+  same build `vcli` bundles and deploys, so it runs on any Linux host
+  regardless of the host's libc.
+- **The Linux daemon assets are statically linked.** The published daemon was
+  a dynamically linked build tied to the build host's libc; it is now the
+  static musl build.
+
+### Changed
+
+- **The release workflow can produce a candidate without publishing.**
+  `workflow_dispatch` builds all four platform targets and uploads them as
+  workflow artifacts only. The GitHub Release and the crates.io publish
+  happen on the tag push, after the candidate has been checked.
+
 ## [1.3.7] - 2026-12-15
 
 X11 reach, a machine-readable CLI surface, and an SSH dependency bump. Three
