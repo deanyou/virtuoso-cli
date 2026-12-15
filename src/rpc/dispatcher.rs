@@ -481,7 +481,23 @@ impl RpcDispatcher {
                 let mode = json_str_or(params.get("mode"), "r")?;
                 crate::commands::maestro::check_session_mode(&mode)?;
                 let skill = ops.open_session(&lib, &cell, &view, &mode);
-                let r = execute_required_skill(client, &skill, "open Maestro session")?;
+                let timeout = match params.get("timeout") {
+                    None => crate::commands::maestro::DEFAULT_OPEN_TIMEOUT_SECS,
+                    Some(value) => {
+                        value
+                            .as_u64()
+                            .filter(|&seconds| seconds > 0)
+                            .ok_or_else(|| {
+                                VirtuosoError::Config(
+                                    "Maestro open timeout must be a positive integer".into(),
+                                )
+                            })?
+                    }
+                };
+                let r = require_skill_result(
+                    client.execute_skill_unchecked(&skill, Some(timeout))?,
+                    "open Maestro session",
+                )?;
                 Ok(serde_json::json!({
                     "status": "ok",
                     "session": r.output_unquoted(),

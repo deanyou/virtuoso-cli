@@ -10,7 +10,6 @@ use crate::transport::ssh::SSHRunner;
 use include_dir::{include_dir, Dir};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
@@ -635,23 +634,10 @@ impl SSHClient {
     }
 
     fn ensure_remote_setup(&self) -> Result<String> {
-        let python = self.runner().detect_python()?;
-
         let setup_dir = setup_dir_for_profile(self.profile.as_deref());
-        self.runner()
-            .run_command(&format!("mkdir -p {setup_dir}"), None)?;
-
-        let daemon_path = if let Some(ref py) = python {
-            if py.contains("2.7") {
-                self.deploy_daemon_27(&setup_dir)?
-            } else {
-                self.deploy_daemon_3(&setup_dir)?
-            }
-        } else {
-            self.deploy_rust_daemon(&setup_dir)?
-        };
-
-        let il_path = self.deploy_il_script(&setup_dir, &daemon_path, python.as_deref())?;
+        self.require_remote_success(&format!("mkdir -p {setup_dir}"))?;
+        let daemon_path = self.deploy_rust_daemon(&setup_dir)?;
+        let il_path = self.deploy_il_script(&setup_dir, &daemon_path)?;
 
         tracing::info!(
             "remote setup complete: profile={:?} daemon={} il={}",
@@ -724,30 +710,17 @@ impl SSHClient {
         Ok(())
     }
 
-    fn deploy_daemon_3(&self, setup_dir: &str) -> Result<String> {
-        let path = format!("{setup_dir}/ramic_bridge_daemon_3.py");
-        let content = RESOURCES
-            .get_file("daemons/ramic_bridge_daemon_3.py")
-            .and_then(|f| f.contents_utf8())
-            .ok_or_else(|| {
-                VirtuosoError::Ssh("ramic_bridge_daemon_3.py not found in resources".into())
-            })?;
-
-        self.runner().upload_text(content, &path)?;
-        Ok(path)
-    }
-
-    fn deploy_daemon_27(&self, setup_dir: &str) -> Result<String> {
-        let path = format!("{setup_dir}/ramic_bridge_daemon_27.py");
-        let content = RESOURCES
-            .get_file("daemons/ramic_bridge_daemon_27.py")
-            .and_then(|f| f.contents_utf8())
-            .ok_or_else(|| {
-                VirtuosoError::Ssh("ramic_bridge_daemon_27.py not found in resources".into())
-            })?;
-
-        self.runner().upload_text(content, &path)?;
-        Ok(path)
+    fn require_remote_success(&self, command: &str) -> Result<String> {
+        let result = self.runner().run_command(command, Some(15))?;
+        if result.success {
+            Ok(result.stdout)
+        } else {
+            Err(VirtuosoError::Ssh(format!(
+                "remote daemon setup failed (exit {}): {}",
+                result.returncode,
+                result.stderr.trim()
+            )))
+        }
     }
 
     fn deploy_rust_daemon(&self, setup_dir: &str) -> Result<String> {
@@ -762,7 +735,9 @@ impl SSHClient {
             }
         };
 
-        let path = format!("{setup_dir}/{binary_name}");
+        let expected_version = env!("CARGO_PKG_VERSION");
+        let path = format!("{setup_dir}/{binary_name}-{expected_version}");
+        let staged = format!("{path}.{}", uuid::Uuid::new_v4());
 
         let embedded = RESOURCES
             .get_file(format!("daemons/{binary_name}"))
@@ -771,33 +746,41 @@ impl SSHClient {
             })?;
 
         let content = embedded.contents();
-        let tmp = tempfile::NamedTempFile::new()
-            .map_err(|e| VirtuosoError::Ssh(format!("temp file failed: {e}")))?;
-        tmp.as_file()
-            .write_all(content)
-            .map_err(|e| VirtuosoError::Ssh(format!("write temp failed: {e}")))?;
+        let tmp = tempfile::tempdir()?;
+        let local = tmp
+            .path()
+            .join(staged.rsplit('/').next().expect("staged basename"));
+        fs::write(&local, content)?;
+        let local = local
+            .to_str()
+            .ok_or_else(|| VirtuosoError::Ssh("temporary daemon path is not UTF-8".into()))?;
 
-        self.runner().upload(tmp.path().to_str().unwrap(), &path)?;
-        self.runner()
-            .run_command(&format!("chmod +x {path}"), None)?;
-
-        Ok(path)
+        let result = (|| {
+            self.runner().upload(local, &staged)?;
+            let reported =
+                self.require_remote_success(&format!("chmod 700 {staged} && {staged} --version"))?;
+            if reported.trim() != expected_version {
+                return Err(VirtuosoError::Ssh(format!(
+                    "refusing daemon version {:?}; expected {expected_version}",
+                    reported.trim()
+                )));
+            }
+            self.require_remote_success(&format!("mv -f {staged} {path}"))?;
+            Ok(path)
+        })();
+        if result.is_err() {
+            let _ = self.require_remote_success(&format!("rm -f {staged}"));
+        }
+        result
     }
 
-    fn deploy_il_script(
-        &self,
-        setup_dir: &str,
-        daemon_path: &str,
-        python: Option<&str>,
-    ) -> Result<String> {
+    fn deploy_il_script(&self, setup_dir: &str, daemon_path: &str) -> Result<String> {
         let il_content = RESOURCES
             .get_file("ramic_bridge.il")
             .and_then(|f| f.contents_utf8())
             .ok_or_else(|| VirtuosoError::Ssh("ramic_bridge.il not found in resources".into()))?;
 
-        let il_content = il_content
-            .replace("__DAEMON_PATH__", daemon_path)
-            .replace("__PYTHON_CMD__", python.unwrap_or(""));
+        let il_content = il_content.replace("__DAEMON_PATH__", daemon_path);
 
         let path = format!("{setup_dir}/ramic_bridge.il");
         self.runner().upload_text(&il_content, &path)?;

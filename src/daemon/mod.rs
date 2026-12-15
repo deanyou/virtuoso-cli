@@ -309,12 +309,25 @@ pub fn handle_connection_with_read_timeout(
     port: u16,
     read_timeout: Duration,
 ) -> io::Result<()> {
-    CALLS.fetch_add(1, Ordering::Relaxed);
-
     let mut req_bytes = Vec::new();
     conn.set_read_timeout(Some(read_timeout))?;
     conn.read_to_end(&mut req_bytes)?;
 
+    if req_bytes == channel_state::STATUS_REQUEST {
+        serde_json::to_writer(
+            &mut *conn,
+            &channel_state::DaemonStatus {
+                protocol: 1,
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                user: std::env::var("USER").ok().filter(|user| !user.is_empty()),
+                hung: state.is_hung(),
+            },
+        )?;
+        let _ = conn.shutdown(Shutdown::Both);
+        return Ok(());
+    }
+
+    CALLS.fetch_add(1, Ordering::Relaxed);
     let req: SkillRequest = serde_json::from_slice(&req_bytes)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid json: {e}")))?;
 

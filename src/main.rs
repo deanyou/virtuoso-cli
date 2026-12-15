@@ -42,7 +42,7 @@ pub use auth::Auth;
 pub use rpc::schema::standard_schema;
 pub use transaction::{SchematicDiff, SchematicSnapshot, TransactionManager};
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use output::{print_json, OutputFormat};
 
 #[derive(Parser)]
@@ -1151,6 +1151,8 @@ enum MaestroCmd {
         /// that does not exist yet.
         #[arg(long, default_value = "r")]
         mode: String,
+        #[arg(long, default_value_t = commands::maestro::DEFAULT_OPEN_TIMEOUT_SECS, help = "Evaluation deadline for this open only, in seconds", value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: u64,
     },
 
     /// Switch an open Maestro session between read-only and editable
@@ -2552,7 +2554,14 @@ fn dispatch_maestro(cmd: MaestroCmd) -> error::Result<serde_json::Value> {
             cell,
             view,
             mode,
-        } => commands::maestro::open(&lib, &cell, &view, &mode),
+            timeout,
+        } => {
+            if timeout == commands::maestro::DEFAULT_OPEN_TIMEOUT_SECS {
+                commands::maestro::open(&lib, &cell, &view, &mode)
+            } else {
+                commands::maestro::open_with_timeout(&lib, &cell, &view, &mode, timeout)
+            }
+        }
         MaestroCmd::SetMode { session, mode } => commands::maestro::set_mode(&session, &mode),
         MaestroCmd::Close { session } => commands::maestro::close(&session),
         MaestroCmd::ListSessions => commands::maestro::list_sessions(),
@@ -3102,10 +3111,11 @@ fn main() {
         Commands::Window(cmd) => dispatch_window(cmd, ctx.as_ref().unwrap()),
         Commands::Diag(cmd) => dispatch_diag(cmd, ctx.as_ref().unwrap()),
         Commands::Schema { all, noun, verb } => {
+            let cli_cmd = Cli::command();
             let schema = if all || noun.is_none() {
-                commands::schema::show(None, None)
+                commands::schema::show(&cli_cmd, None, None)
             } else {
-                commands::schema::show(noun.as_deref(), verb.as_deref())
+                commands::schema::show(&cli_cmd, noun.as_deref(), verb.as_deref())
             };
             print_json(&schema);
             std::process::exit(0);
