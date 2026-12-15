@@ -9,6 +9,122 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Prefix every Maestro (ADE) session name carries.
+const MAESTRO_SESSION_PREFIX: &str = "fnxSession";
+
+/// What a `--session` value names, when the command is a Maestro subcommand.
+///
+/// Maestro subcommands carry their own `--session` flag for the *Maestro*
+/// session name (`fnxSessionN`), while the global `--session` selects the
+/// *Virtuoso bridge* session (`<host>-<user>-<port>`). Clap folds both flags
+/// into one value, so the value has to be classified before it can be used —
+/// writing a Maestro session name into `VB_SESSION` makes the client look for
+/// a bridge session file that does not exist and fall back to `VB_PORT=0`
+/// (ECONNREFUSED), and ignoring a bridge session id makes the client pick a
+/// *different* Virtuoso instance than the one the user named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionArgKind {
+    /// A bridge session id (`<host>-<user>-<port>`) — selects the Virtuoso
+    /// instance and must be written to `VB_SESSION`.
+    Bridge,
+    /// A Maestro session name (`fnxSessionN`) — Maestro only, never
+    /// `VB_SESSION`.
+    Maestro,
+    /// Undecidable — the caller must fail loudly instead of guessing.
+    Unknown,
+}
+
+/// Classify a `--session` value by shape alone (no filesystem access).
+///
+/// The bridge session id is built by the SKILL bridge as
+/// `sprintf(nil "%s-%d" RBSessionBase RBPort)` where `RBSessionBase` is
+/// `<hostname>-<username>` (see `resources/ramic_bridge.il`), so a bridge id
+/// always ends in a numeric port and carries at least three dash-separated
+/// fields.
+pub fn classify_session_arg(value: &str) -> SessionArgKind {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return SessionArgKind::Unknown;
+    }
+    if trimmed.starts_with(MAESTRO_SESSION_PREFIX) {
+        return SessionArgKind::Maestro;
+    }
+    if looks_like_bridge_session_id(trimmed) {
+        return SessionArgKind::Bridge;
+    }
+    SessionArgKind::Unknown
+}
+
+/// `<host>-<user>-<port>` → the trailing field is the port.
+fn looks_like_bridge_session_id(value: &str) -> bool {
+    let mut fields = value.rsplitn(2, '-');
+    let port = match fields.next() {
+        Some(p) => p,
+        None => return false,
+    };
+    let head = match fields.next() {
+        Some(h) => h,
+        None => return false,
+    };
+    if !head.contains('-') {
+        return false;
+    }
+    match port.parse::<u16>() {
+        Ok(p) => p > 0,
+        Err(_) => false,
+    }
+}
+
+/// Is this id registered as a live Virtuoso session (`vcli session list`)?
+///
+/// The registry is the authoritative answer to "does this id name a Virtuoso
+/// instance"; the shape heuristic above is only a fallback for ids that are
+/// not registered (yet).
+fn is_registered_bridge_session(value: &str) -> bool {
+    crate::models::SessionInfo::list()
+        .map(|sessions| sessions.iter().any(|s| s.id == value))
+        .unwrap_or(false)
+}
+
+/// Resolve the `VB_SESSION` value implied by a Maestro command's `--session`.
+///
+/// * `Ok(Some(id))` — the value names a Virtuoso bridge session: write it to
+///   `VB_SESSION` so the client connects to *that* instance.
+/// * `Ok(None)` — the value names a Maestro session (`fnxSessionN`): it must
+///   never reach `VB_SESSION`.
+/// * `Err(msg)` — the value cannot be classified. The caller must fail
+///   instead of silently connecting to some other Virtuoso instance.
+pub fn resolve_maestro_session_env(value: &str) -> std::result::Result<Option<String>, String> {
+    match classify_session_arg(value) {
+        SessionArgKind::Bridge => Ok(Some(value.trim().to_string())),
+        SessionArgKind::Maestro => Ok(None),
+        SessionArgKind::Unknown => {
+            if is_registered_bridge_session(value.trim()) {
+                Ok(Some(value.trim().to_string()))
+            } else {
+                Err(ambiguous_session_arg_message(value))
+            }
+        }
+    }
+}
+
+/// Error text for a `--session` value that names neither a bridge session nor a
+/// Maestro session.
+///
+/// The message must stay unambiguous: it points at `VB_SESSION` for the
+/// Virtuoso instance and at the *subcommand's* `--session` for the Maestro
+/// session, so it never tells the user to "use --session" for the wrong thing.
+pub fn ambiguous_session_arg_message(value: &str) -> String {
+    format!(
+        "cannot tell what '--session {value}' refers to: it is neither a Virtuoso bridge \
+         session id (<host>-<user>-<port>) nor a Maestro session name ({MAESTRO_SESSION_PREFIX}N).\n\
+         Select the Virtuoso instance with VB_SESSION=<bridge-session-id> \
+         (e.g. 'VB_SESSION=host-user-1234 vcli maestro ...'),\n\
+         and select the Maestro session with the subcommand's own --session \
+         (e.g. 'vcli maestro run --session {MAESTRO_SESSION_PREFIX}0')."
+    )
+}
+
 /// Rejects anything but `"r"` / `"a"` before it reaches SKILL.
 ///
 /// `maeOpenSetup` ignores an unrecognised `?mode` and falls back to its own
@@ -25,12 +141,29 @@ pub(crate) fn check_session_mode(mode: &str) -> Result<()> {
     Ok(())
 }
 
+pub const DEFAULT_OPEN_TIMEOUT_SECS: u64 = 120;
+
 pub fn open(lib: &str, cell: &str, view: &str, mode: &str) -> Result<Value> {
+    open_with_timeout(lib, cell, view, mode, DEFAULT_OPEN_TIMEOUT_SECS)
+}
+
+pub fn open_with_timeout(
+    lib: &str,
+    cell: &str,
+    view: &str,
+    mode: &str,
+    timeout: u64,
+) -> Result<Value> {
+    if timeout == 0 {
+        return Err(VirtuosoError::Config(
+            "Maestro open timeout must be positive".into(),
+        ));
+    }
     check_session_mode(mode)?;
     let client = VirtuosoClient::from_env()?;
     let skill = client.maestro.open_session(lib, cell, view, mode);
     let r = client
-        .execute_skill(&skill, None)?
+        .execute_skill(&skill, Some(timeout))?
         .ok_or_exec("open session")?;
     Ok(json!({
         "status": "success",
@@ -134,7 +267,6 @@ pub fn get_analyses(session: &str, test: Option<&str>) -> Result<Value> {
         .execute_skill(&skill, None)?
         .ok_or_exec("get analyses")?;
 
-    // maeGetEnabledAnalysis returns a SKILL list e.g. ("ac" "dc") — parse to JSON array.
     use crate::client::skill_sexp::{parse_sexp, SexpVal};
     let analyses: Value = match parse_sexp(r.output_unquoted()) {
         Ok(SexpVal::List(items)) => {
@@ -222,7 +354,6 @@ pub fn run_with_analysis(
             .maestro
             .run_with_dec(session, at, alist.as_deref(), *dec_val)
     } else {
-        // No dec: existing path — set analysis then run
         if let Some(at) = analysis_type {
             let (alist, version) = match options {
                 None => (None, crate::version::VirtuosoVersion::IC23),
@@ -248,7 +379,6 @@ pub fn run_with_analysis(
         client.maestro.run_simulation(session)
     };
 
-    // dec injection uses system(sed) — requires Admin capability + whitelist bypass
     if dec.is_some() {
         client
             .execute_skill_admin(&skill, None)?
@@ -323,13 +453,11 @@ pub fn session_info(session: Option<&str>) -> Result<Value> {
     let skill = client.maestro.focused_window_skill();
     let r = client.execute_skill(&skill, None)?;
 
-    // SKILL output: (title davSession (all_titles...) (sessions...) run_dir_or_nil)
     let tokens = parse_skill_list_top_level(&r.output);
     let focused = tokens.first().and_then(|t| extract_skill_string_token(t));
     let dav_session = tokens.get(1).and_then(|t| extract_skill_string_token(t));
     let bundled_run_dir = tokens.get(4).and_then(|t| extract_skill_string_token(t));
 
-    // Parse all available Maestro sessions from token[3] = maeGetSessions()
     let available_sessions: Vec<String> = tokens
         .get(3)
         .map(|t| {
@@ -342,7 +470,6 @@ pub fn session_info(session: Option<&str>) -> Result<Value> {
 
     let parsed = focused.as_deref().and_then(parse_ade_title);
 
-    // Auto-select when focused window has no ADE info and exactly one session exists
     let auto_session = if parsed.is_none() && dav_session.is_none() && available_sessions.len() == 1
     {
         Some(available_sessions[0].clone())
@@ -350,13 +477,11 @@ pub fn session_info(session: Option<&str>) -> Result<Value> {
         None
     };
 
-    // Resolve effective session: explicit arg → davSession from window → auto-select
     let effective_session = session
         .map(str::to_owned)
         .or_else(|| dav_session.clone())
         .or_else(|| auto_session.clone());
 
-    // run_dir: bundled covers the focused-window case; second RTT for explicit/auto sessions
     let run_dir = if let Some(s) = session.filter(|s| Some(*s) != dav_session.as_deref()) {
         let skill2 = client.maestro.run_dir_skill(s);
         let r2 = client.execute_skill(&skill2, None)?;
@@ -586,7 +711,6 @@ pub fn get_output_value_from_history(
     corner: Option<&str>,
 ) -> Result<Value> {
     let client = VirtuosoClient::from_env()?;
-    // Use the combined method that opens results first
     let skill = client
         .maestro
         .get_output_value_with_open(history, name, test_name, corner);
@@ -661,7 +785,6 @@ pub fn snapshot(
 
     let client = VirtuosoClient::from_env()?;
 
-    // 1. Resolve session and run directory
     let session_info = snapshot_resolve_session(&client, session)?;
 
     let session_name = session_info
@@ -675,15 +798,10 @@ pub fn snapshot(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| VirtuosoError::Execution("run_dir not found for session".into()))?;
 
-    // 2. Resolve history (default: newest by mtime sort)
     let history_name = match history {
         Some(h) => h.to_string(),
         None => {
             let skill = client.maestro.get_history_list();
-            // Unchecked — SKILL is generated internally, and the capability
-            // check already ran at RPC dispatch. `maestro.snapshot` is the
-            // forensics tool: gating it makes it unavailable to non-Admin
-            // callers exactly when something has gone wrong and they need it.
             let r = client.execute_skill_unchecked(&skill, None)?;
             let histories: Vec<String> = parse_skill_json(&r.output)
                 .and_then(|v| {
@@ -703,7 +821,6 @@ pub fn snapshot(
         }
     };
 
-    // 3. Load filter rules (built-in or custom YAML)
     #[derive(serde::Deserialize)]
     #[serde(default)]
     struct FilterRules {
@@ -749,7 +866,6 @@ pub fn snapshot(
         FilterRules::default()
     };
 
-    // 4. Pattern matching helper
     fn matches_pattern(filename: &str, patterns: &[String]) -> bool {
         for p in patterns {
             if let Some(suffix) = p.strip_prefix('*') {
@@ -757,7 +873,6 @@ pub fn snapshot(
                     return true;
                 }
             } else if p.contains('*') {
-                // Simple prefix glob
                 if let Some(star) = p.find('*') {
                     let prefix = &p[..star];
                     if filename.starts_with(prefix) {
@@ -788,11 +903,10 @@ pub fn snapshot(
         })
     }
 
-    // 5. Collect files from run directory structure
     let run_base = Path::new(run_dir);
     let history_dir = run_base.join(&history_name);
 
-    let mut collected: Vec<(String, String)> = Vec::new(); // (src_path, rel_path)
+    let mut collected: Vec<(String, String)> = Vec::new();
 
     // Session-level files
     for pattern in rules
@@ -807,7 +921,6 @@ pub fn snapshot(
         }
     }
 
-    // Point-level files
     let pt_dirs: Vec<_> = std::fs::read_dir(&history_dir)
         .into_iter()
         .flatten()
@@ -819,7 +932,6 @@ pub fn snapshot(
         let pt_name = pt_entry.file_name().to_string_lossy().into_owned();
         let pt_path = pt_entry.path();
 
-        // Run-level logs: <pt>/run/<run_name>/<tb>/*.log etc.
         let run_dir_inner = pt_path.join("run");
         if run_dir_inner.exists() {
             if let Ok(run_dirs) = std::fs::read_dir(&run_dir_inner) {
@@ -863,7 +975,6 @@ pub fn snapshot(
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().into_owned();
                     let rel = format!("{}/psf/{}", pt_name, name);
-                    // Always include spectre.out and logFile
                     let is_fixed = name == "spectre.out" || name == "logFile";
                     let matches_psf = matches_pattern(
                         &name,
@@ -887,7 +998,6 @@ pub fn snapshot(
         }
     }
 
-    // 6. Create output directory and copy files
     let output_path = Path::new(output_dir);
     fs::create_dir_all(output_path).map_err(|e| VirtuosoError::Io(std::io::Error::other(e)))?;
 
@@ -919,7 +1029,6 @@ pub fn snapshot(
 /// Resolve session name and run_dir from optional session arg.
 fn snapshot_resolve_session(client: &VirtuosoClient, session: Option<&str>) -> Result<Value> {
     let skill = client.maestro.focused_window_skill();
-    // Unchecked — called from `snapshot`; see the note there.
     let r = client.execute_skill_unchecked(&skill, None)?;
 
     let tokens = parse_skill_list_top_level(&r.output);
@@ -930,7 +1039,6 @@ fn snapshot_resolve_session(client: &VirtuosoClient, session: Option<&str>) -> R
     let run_dir = if let Some(ref s) = effective {
         if Some(s.as_str()) != dav_session.as_deref() {
             let skill2 = client.maestro.run_dir_skill(s);
-            // Unchecked — called from `snapshot`; see the note there.
             let r2 = client.execute_skill_unchecked(&skill2, None)?;
             r2.output_unquoted().to_string()
         } else {
@@ -1134,14 +1242,9 @@ pub(crate) fn remote_dir_has_entries(find_output: &str) -> bool {
 /// other special file types (FIFO, socket, device, …) are skipped.
 fn enumerate_local_files(root: &Path) -> Vec<String> {
     fn walk(p: &Path, base: &Path, out: &mut Vec<String>) {
-        // `symlink_metadata` does NOT follow symlinks: for a symlink, the
-        // returned `file_type()` reports `is_symlink() == true`. That lets
-        // us skip links entirely (never recurse into a symlinked dir,
-        // never include a symlinked file's target contents).
         if let Ok(m) = std::fs::symlink_metadata(p) {
             let ft = m.file_type();
             if ft.is_symlink() {
-                // Intentionally skip; never follow.
                 return;
             }
             if ft.is_dir() {
@@ -1159,9 +1262,6 @@ fn enumerate_local_files(root: &Path) -> Vec<String> {
                     }
                 }
             }
-            // Other special file types (FIFO, socket, device, …) are
-            // intentionally skipped — they are not regular files and
-            // we cannot meaningfully enumerate their contents here.
         }
     }
 
@@ -1189,11 +1289,7 @@ fn enumerate_local_files(root: &Path) -> Vec<String> {
 pub(crate) fn validate_output_dir_for_download(output_dir: &str) -> Result<std::path::PathBuf> {
     let path = Path::new(output_dir);
     match std::fs::metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Nonexistent — atomic_publish_no_replace will materialize
-            // it via the rename. Safe.
-            Ok(path.to_path_buf())
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path.to_path_buf()),
         Err(e) => Err(VirtuosoError::Config(format!(
             "cannot stat output_dir '{output_dir}': {e}"
         ))),
@@ -1204,9 +1300,6 @@ pub(crate) fn validate_output_dir_for_download(output_dir: &str) -> Result<std::
                      refusing to use it as a download destination"
                 )));
             }
-            // Path exists and is a directory. Whether empty or not,
-            // the atomic rename MUST refuse it (any pre-existing entry
-            // is preserved byte-for-byte via EEXIST / ENOTEMPTY).
             Err(VirtuosoError::Conflict(format!(
                 "output_dir '{output_dir}' already exists; \
                  refusing to overwrite (contents preserved byte-for-byte). \
@@ -1330,8 +1423,6 @@ impl Drop for StagingGuard {
         if self.disarmed {
             return;
         }
-        // Same-parent check first: refuse anything that no longer
-        // lives under the parent we were created for.
         match self.path.parent() {
             Some(p) if p == self.expected_parent.as_path() => {}
             _ => return,
@@ -1340,18 +1431,13 @@ impl Drop for StagingGuard {
             Some(n) => n,
             None => return,
         };
-        // Exact-length check: prefix + exactly 32 hex chars.
         let expected_len = CORNER_NETLIST_STAGING_PREFIX.len() + 32;
         if name.len() != expected_len {
             return;
         }
-        // Prefix check.
         if !name.starts_with(CORNER_NETLIST_STAGING_PREFIX) {
             return;
         }
-        // Suffix check: 32 lowercase hex chars (`[0-9a-f]` only —
-        // uppercase `A-F` is rejected so the guard never confuses a
-        // tampered or non-UUID leaf with our own).
         let suffix = &name[CORNER_NETLIST_STAGING_PREFIX.len()..];
         if !suffix.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')) {
             return;
@@ -1472,9 +1558,6 @@ fn publish_path_cstrings(
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    // CString from raw OsStrExt bytes. We never let Rust do a
-    // lossy UTF-8 conversion or insert a NUL byte from a path that
-    // happens to contain one — a non-UTF-8 path is a Config error.
     let src_c = CString::new(src.as_os_str().as_bytes()).map_err(|e| {
         VirtuosoError::Config(format!(
             "atomic publish unsupported: staging path contains an interior NUL byte: {e}; \
@@ -1490,17 +1573,11 @@ fn publish_path_cstrings(
     Ok((src_c, dst_c))
 }
 
-// On platforms with no exclusive-rename syscall, `src`/`dst` are never read
-// — the function only reports "unsupported". Silence that one narrow case
-// instead of weakening the signature for platforms that do use them.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux")),
     allow(unused_variables)
 )]
 pub(crate) fn atomic_publish_no_replace(src: &Path, dst: &Path, remote_dir: &str) -> Result<()> {
-    // Only the platforms whose exclusive-rename syscall we call below need
-    // the C string arguments. Unsupported platforms take neither binding
-    // and fall through to the explicit Config error at the end.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::io::Error as IoError;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1508,9 +1585,6 @@ pub(crate) fn atomic_publish_no_replace(src: &Path, dst: &Path, remote_dir: &str
 
     #[cfg(target_os = "macos")]
     {
-        // RENAME_EXCL on macOS: 0x00000004. Returns 0 on success, -1
-        // on failure with errno set. EEXIST = destination already
-        // exists (file or non-empty directory); we map that to Conflict.
         const RENAME_EXCL: libc::c_uint = 0x00000004;
         let res = unsafe { libc::renamex_np(src_c.as_ptr(), dst_c.as_ptr(), RENAME_EXCL) };
         if res == 0 {
@@ -1518,9 +1592,6 @@ pub(crate) fn atomic_publish_no_replace(src: &Path, dst: &Path, remote_dir: &str
         }
         let err = IoError::last_os_error();
         let errno = err.raw_os_error().unwrap_or(0);
-        // libc::EEXIST == 17 on Darwin; we still match the symbolic
-        // constant rather than the literal so cross-platform review is
-        // safer.
         if errno == libc::EEXIST {
             return Err(VirtuosoError::Conflict(format!(
                 "atomic publish refused: destination '{}' already exists; \
@@ -1542,10 +1613,6 @@ pub(crate) fn atomic_publish_no_replace(src: &Path, dst: &Path, remote_dir: &str
 
     #[cfg(target_os = "linux")]
     {
-        // renameat2 is a glibc 2.28+ symbol; CentOS 7 (glibc 2.17)
-        // links fail because the symbol is absent. Delegate to
-        // sys::linux_rename which resolves via dlsym / raw syscall /
-        // stat+renameat fallback transparently.
         let res = unsafe {
             crate::sys::linux_rename::rename_noreplace(
                 libc::AT_FDCWD,
@@ -1650,9 +1717,6 @@ pub fn create_corner_netlist(
     corner: &str,
     output_dir: &str,
 ) -> Result<Value> {
-    // 1. Validate config / remote host (no remote side effect yet).
-    //    Use `?` directly so the original `VirtuosoError` variant from
-    //    `Config::from_env` is preserved (no flattening into `Config`).
     let cfg = Config::from_env()?;
     if cfg
         .remote_host
@@ -1669,34 +1733,21 @@ pub fn create_corner_netlist(
         ));
     }
 
-    // 2. Validate output_dir BEFORE any remote side effect (best-effort
-    //    preflight). The authoritative guard is publish-time
-    //    `atomic_publish_no_replace`, which rejects an existing
-    //    destination as Conflict and preserves it byte-for-byte.
     let local_path = validate_output_dir_for_download(output_dir)?;
 
-    // 3. Initialize client early so connection/timeout/auth errors
-    //    surface with their original variant (not flattened into
-    //    `Execution`). This is still a pure local step — no remote
-    //    side effects until step 5.
     let client = VirtuosoClient::from_env()?;
 
-    // 4. Build the remote transport from the same Config
     let ssh: Arc<dyn RemoteTransport> = crate::transport::backend::open_transport(&cfg)?;
 
-    // 5. Generate a unique remote temp dir (fixed prefix + UUIDv4 suffix)
     let remote_dir = corner_netlist_remote_path();
     tracing::info!(
         "create_corner_netlist: session={session} test={test} corner={corner} remote_dir={remote_dir}"
     );
 
-    // 6. mkdir on remote (quoted, never fails because of special chars in path)
     let mkdir_q = corner_netlist_mkdir_command(&remote_dir);
     let mkdir_r = ssh
         .run_command(&CommandRequest::untimed(&mkdir_q))
         .map_err(|e| {
-            // Prefix with the structured code so a consumer can classify the
-            // failure without substring-matching the message.
             VirtuosoError::Ssh(format!(
                 "{}: {e}; netlist artifacts preserved at remote_dir={remote_dir}",
                 e.code()
@@ -1709,12 +1760,6 @@ pub fn create_corner_netlist(
         )));
     }
 
-    // 7. Execute the SKILL builder via the existing daemon connection.
-    //    Preserve variant/exit-code semantics: Connection/Timeout/Ssh/etc
-    //    errors are NOT flattened into Execution. Only SKILL nil (via
-    //    ok_or_exec) is mapped to Execution. `with_remote_dir_context`
-    //    converts bare `Timeout(secs)` to `TimeoutWithContext(secs,
-    //    remote_dir)` so timeout semantics are preserved.
     let skill = client
         .maestro
         .create_netlist_for_corner(test, corner, &remote_dir, session);
@@ -1722,19 +1767,11 @@ pub fn create_corner_netlist(
         .execute_skill_unchecked(&skill, None)
         .map_err(|e| with_remote_dir_context(e, &remote_dir))?;
     if let Err(e) = exec_result.ok_or_exec("create netlist for corner") {
-        // The SKILL side said `nil` and nothing else. Whatever the netlister
-        // actually complained about is in the log it just wrote — read it back
-        // before reporting, otherwise the operator gets a path and a shrug.
-        // And when the netlister wrote no log at all (the usual case for a name
-        // it rejected outright), name the corners that would have worked.
         let e = with_netlister_log(e, ssh.as_ref(), &remote_dir);
         let e = with_available_corners(e, &client, session, corner);
         return Err(with_remote_dir_context(e, &remote_dir));
     }
 
-    // 8. Verify remote dir has at least one non-empty regular file:
-    //    `find <quoted> -mindepth 1 -type f -size +0c -print -quit`
-    //    (NOT `ls -la`.) Empty → preserve the remote dir for forensics.
     let verify_q = corner_netlist_verify_command(&remote_dir);
     let verify_r = ssh
         .run_command(&CommandRequest::untimed(&verify_q))
@@ -1751,10 +1788,6 @@ pub fn create_corner_netlist(
         )));
     }
     if !remote_dir_has_entries(&verify_r.stdout) {
-        // No non-empty regular files → preserve the remote dir so the
-        // user can decide what to do. Same reasoning as step 7: SKILL
-        // returned non-nil yet produced nothing, so the "why" is only in
-        // the netlister's log.
         return Err(with_netlister_log(
             VirtuosoError::Execution(format!(
                 "remote netlist dir {remote_dir} contains no non-empty regular files \
@@ -1765,24 +1798,13 @@ pub fn create_corner_netlist(
         ));
     }
 
-    // 9. Allocate a unique local staging directory owned by THIS
-    //    invocation, as a SIBLING of `output_dir` (same parent dir) so
-    //    the publish step is a single-filesystem atomic rename.
-    //    `download_dir` is NEVER called with the user `output_dir`; the
-    //    staging dir is the only place the network pipeline writes.
     let staging_path = corner_netlist_staging_path(&local_path);
-    // Pass the explicit sibling-staging parent to the guard so Drop's
-    // same-parent check cannot be subverted by a future refactor that
-    // hands the guard a path whose parent was derived somewhere else.
     let staging_expected_parent = staging_path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let staging_guard = StagingGuard::new(staging_path.clone(), staging_expected_parent);
 
-    // 10. Stream the remote dir into the staging path (NOT output_dir).
-    //     On failure the RAII guard removes staging; the remote dir is
-    //     preserved upstream.
     if let Err(e) = ssh.download_dir(&DownloadDirRequest::untimed(&remote_dir, &staging_path)) {
         return Err(VirtuosoError::Ssh(format!(
             "{}: {e}; netlist artifacts preserved at remote_dir={remote_dir}",
@@ -1790,37 +1812,18 @@ pub fn create_corner_netlist(
         )));
     }
 
-    // 11. Validate the staging tree. `validate_staging_recursive` uses
-    //     `symlink_metadata` so it never follows links and rejects
-    //     symlinks, FIFOs, sockets, devices, etc. It also requires at
-    //     least one non-empty regular file.
     if let Err(e) = validate_staging_recursive(&staging_path) {
         return Err(VirtuosoError::Ssh(format!(
             "{e}; netlist artifacts preserved at remote_dir={remote_dir}"
         )));
     }
 
-    // 12. Atomically publish the staging tree as `output_dir` in a
-    //     single renamex_np RENAME_EXCL / renameat2 RENAME_NOREPLACE
-    //     syscall. Destination MUST NOT already exist (caller enforced
-    //     via `validate_output_dir_for_download`); if it does, EEXIST
-    //     or ENOTEMPTY is mapped to Conflict and the operator's existing
-    //     data is preserved byte-for-byte. ALL errors mention
-    //     `remote_dir`. NO `std::fs::rename` fallback — non-atomic
-    //     rename would risk partial-publish visibility.
     atomic_publish_no_replace(&staging_path, &local_path, &remote_dir)?;
 
-    // 13. The atomic rename succeeded — staging has been consumed and
-    //     is now `output_dir`. Explicitly disarm the guard so it does
-    //     NOT try to `remove_dir_all` the freshly-published output.
     drop(staging_guard);
 
-    // 14. Successful publish — enumerate files for the JSON reply.
     let files = enumerate_local_files(&local_path);
 
-    // 15. Remote cleanup — only after successful local publish/staging
-    //     drop. Existing contract: never pretend full success if the
-    //     remote cleanup itself failed.
     let cleanup_q = corner_netlist_cleanup_command(&remote_dir);
     let cleanup_outcome = match ssh.run_command(&CommandRequest::untimed(&cleanup_q)) {
         Ok(r) if r.success => (true, None),
@@ -1884,13 +1887,9 @@ fn with_remote_dir_context(err: VirtuosoError, remote_dir: &str) -> VirtuosoErro
         VirtuosoError::Connection(m) => VirtuosoError::Connection(format!("{m}{ctx}")),
         VirtuosoError::Ssh(m) => VirtuosoError::Ssh(format!("{m}{ctx}")),
         VirtuosoError::Execution(m) => VirtuosoError::Execution(format!("{m}{ctx}")),
-        // Convert bare Timeout → TimeoutWithContext so the user sees
-        // *which* remote dir was preserved when the timeout fired.
         VirtuosoError::Timeout(secs) => {
             VirtuosoError::TimeoutWithContext(secs, remote_dir.to_string())
         }
-        // If the context already mentions this remote_dir, leave it alone.
-        // Otherwise append the standard suffix exactly once.
         VirtuosoError::TimeoutWithContext(secs, m) => {
             if m.contains(&remote_dir_marker) {
                 VirtuosoError::TimeoutWithContext(secs, m)
@@ -1898,10 +1897,696 @@ fn with_remote_dir_context(err: VirtuosoError, remote_dir: &str) -> VirtuosoErro
                 VirtuosoError::TimeoutWithContext(secs, format!("{m}{ctx}"))
             }
         }
-        // Pass-through: Config(_), NotFound(_), Conflict(_), Auth(_),
-        // Io(_), Json(_) — keep original variant.
         other => other,
     }
+}
+
+// ============================================================================
+// Persistent Maestro Jobs  (analogous to PR #173)
+//
+// Safety semantics:
+// - Every submit writes a record. `maeRunSimulation` forks the Spectre
+//   child, so a submit that cannot be confirmed still leaves a record
+//   behind (status=unknown) — there is no orphan simulation.
+// - The run id is read from the submit itself (`maeRunSimulation
+//   (?returnRunId t)`), never guessed in advance: `maeGetSetup` has no
+//   `?runId` keyword, so there is no way to ask for the id of a run that has
+//   not happened yet.
+// - The writability gate fails closed: only an explicit "writable" from the
+//   probe lets a submit through.
+// - The client-id gate compares `resolve_client_id()` — not the raw
+//   `VB_PROFILE`, which is not an identity on its own.
+// - Status polling never contacts CIW. It reads the persisted JSON and asks
+//   the run host about the run directory, over the same transport
+//   `job_logs` uses.
+// - Terminal states are sticky and are persisted the first time they are
+//   observed, so the `--status` filter and the displayed status agree.
+// ============================================================================
+
+use crate::client::bridge::resolve_client_id;
+use crate::maestro_jobs::{MaestroJob, MaestroJobStatus, MaestroJobStore};
+use crate::transport::backend;
+use chrono::Utc;
+use std::collections::HashMap;
+
+/// Submit a Maestro simulation job (non-blocking).
+///
+/// The flow is: probe the session, check the client identity, submit once,
+/// then record what happened.
+///
+/// - The **writability probe** must answer `"writable"`. `"readonly"` and
+///   `"unknown"` both refuse the submit — and `"unknown"` is also what a
+///   session that does not exist answers, because `axlIsSessionReadOnly`
+///   returns `nil` for a writable session *and* for a missing one. The gate
+///   fails closed: only an explicit `"writable"` lets a submit through.
+/// - The **client-identity gate** compares `resolve_client_id()`
+///   (`VB_CLIENT_ID` → `VB_PROFILE` → hostname → `"default"`) against the
+///   client id the session carries and against the client ids of the jobs
+///   already recorded for that session. The store directory is shared by
+///   every profile, so those records are the only record of who owns the
+///   session.
+/// - **The submit happens exactly once.** `maeRunSimulation` is never
+///   retried, and the run id comes from the submit itself.
+/// - **A record always exists afterwards.** Once `maeRunSimulation` has been
+///   issued the Spectre child may exist, so the job is written to the store
+///   even when the run id turns out to belong to another job: a duplicate
+///   becomes a visible, cancellable record instead of an orphan simulation.
+pub fn job_submit(session: &str, test: Option<&str>, name: Option<&str>) -> Result<Value> {
+    let client = VirtuosoClient::from_env()?;
+    let store = MaestroJobStore::new()?;
+
+    let probe_skill = client.maestro.session_writability_skill(session);
+    let probe = client.execute_skill(&probe_skill, None).map_err(|e| {
+        VirtuosoError::Execution(format!(
+            "maestro job submit: the writability probe failed for session {session:?}: {e}; \
+             refusing to submit"
+        ))
+    })?;
+    if !probe.skill_ok() {
+        return Err(VirtuosoError::Execution(format!(
+            "maestro job submit: the writability probe for session {session:?} returned no \
+             result; refusing to submit"
+        )));
+    }
+    check_writable(session, probe.output_unquoted())?;
+
+    let current_client_id = resolve_client_id();
+
+    let session_client_id = read_session_client_id(&client, session);
+
+    let recorded_client_ids: Vec<String> = store
+        .find_active_by_session(session)?
+        .into_iter()
+        .filter_map(|j| j.client_id)
+        .collect();
+    check_client_ids(
+        &current_client_id,
+        session_client_id.as_deref(),
+        &recorded_client_ids,
+    )?;
+
+    let submit_skill = client.maestro.submit_skill(session);
+    let (run_id, pid) = match client.execute_skill(&submit_skill, None) {
+        Ok(r) => {
+            let (run_id, pid) = parse_submit_output(r.output_unquoted());
+            match run_id {
+                Some(rid) => (Some(rid), pid),
+                None => {
+                    let job = record_unknown_submission(
+                        &store,
+                        session,
+                        test,
+                        name,
+                        "maeRunSimulation returned no run id",
+                    );
+                    return Err(VirtuosoError::Execution(format!(
+                        "maestro job submit: maeRunSimulation returned no run id for session \
+                         {session:?}; job_id={} recorded with status=unknown",
+                        job.job_id
+                    )));
+                }
+            }
+        }
+        Err(e) => {
+            let job = record_unknown_submission(
+                &store,
+                session,
+                test,
+                name,
+                &format!("the submit outcome is unknown: {e}"),
+            );
+            return Err(VirtuosoError::Execution(format!(
+                "maestro job submit: the submit outcome is unknown ({e}); job_id={} recorded \
+                 with status=unknown — poll it with maestro job status",
+                job.job_id
+            )));
+        }
+    };
+
+    let run_dir = read_run_dir(&client, session);
+
+    let mut job = MaestroJob::new(
+        session.to_string(),
+        test.map(String::from),
+        name.map(String::from),
+    );
+    job.run_id = run_id.clone();
+    job.pid = pid;
+    job.run_dir = run_dir;
+    job.status = MaestroJobStatus::Running;
+    job.updated_at = Utc::now();
+
+    let (job, duplicate) = match record_submitted_job(&store, job.clone()) {
+        Ok(v) => v,
+        Err(e) => {
+            job.status = MaestroJobStatus::Unknown;
+            job.error_message = Some(format!("persistence failed after acknowledgement: {e}"));
+            job.updated_at = Utc::now();
+            let _ = store.save(&job);
+            return Err(VirtuosoError::Execution(format!(
+                "maestro job submit: maeRunSimulation succeeded but persistence failed after \
+                 acknowledgement; job_id={} recorded with status=unknown — poll it with maestro \
+                 job status",
+                job.job_id
+            )));
+        }
+    };
+
+    Ok(json!({
+        "job_id": job.job_id,
+        "status": job.status,
+        "run_id": job.run_id,
+        "run_dir": job.run_dir,
+        "pid": job.pid,
+        "session": session,
+        "test": test,
+        "duplicate": duplicate.is_some(),
+        "duplicate_of": duplicate.as_ref().map(|j| j.job_id.clone()),
+    }))
+}
+
+/// Write the record for a submit that has already been issued.
+///
+/// A record ALWAYS exists once `maeRunSimulation` has been issued: the
+/// Spectre child may exist, so a submit that cannot be recorded must still
+/// leave a trace. When the run id turns out to belong to another job, the
+/// record is written anyway — status `unknown`, with a note that says why —
+/// so the duplicate is a visible, cancellable record instead of an orphan
+/// simulation.
+///
+/// Returns the stored record and the job that already owns the run id, if
+/// any.
+fn record_submitted_job(
+    store: &MaestroJobStore,
+    mut job: MaestroJob,
+) -> std::io::Result<(MaestroJob, Option<MaestroJob>)> {
+    let duplicate = match job.run_id.as_ref() {
+        Some(rid) => store.find_by_run_id(rid)?,
+        None => None,
+    };
+    if let Some(existing) = &duplicate {
+        job.status = MaestroJobStatus::Unknown;
+        let rid = job.run_id.clone().unwrap_or_default();
+        job.error_message = Some(format!(
+            "duplicate run id {rid:?}: job {} already owns this run id. This record exists so \
+             the simulation started by this call is not an orphan; it is not a separate run.",
+            existing.job_id
+        ));
+    }
+    store.save(&job)?;
+    Ok((job, duplicate))
+}
+
+/// Read the run id and the pid out of the submit's answer.
+///
+/// The submit answers `(run_id pid)`. The run id is the id Maestro assigned
+/// to THIS run, so the submit is the only place it can be read from — there
+/// is no pre-submit probe for the id of a run that has not happened yet.
+/// `"nil"` means the submit produced no run.
+fn parse_submit_output(output: &str) -> (Option<String>, Option<u32>) {
+    let tokens = parse_skill_list_top_level(output);
+    let run_id = tokens
+        .first()
+        .and_then(|t| extract_skill_string_token(t))
+        .filter(|s| s != "nil");
+    let pid = tokens.get(1).and_then(|t| t.trim().parse::<u32>().ok());
+    (run_id, pid)
+}
+
+/// Turn the writability probe's answer into a submit decision.
+///
+/// Only `"writable"` passes. `"readonly"` is refused with the fix in the
+/// message. Anything else — including the `"unknown"` a missing session
+/// produces, and the `"nil"` an older probe returned for both a writable and
+/// a missing session — is refused as well: the gate fails closed, because
+/// "I could not prove the session is writable" is not "the session is
+/// writable".
+fn check_writable(session: &str, probe: &str) -> Result<()> {
+    match probe.trim().trim_matches('"') {
+        "writable" => Ok(()),
+        "readonly" => Err(VirtuosoError::Execution(format!(
+            "maestro job submit: session {session:?} is read-only; open it with mode=a \
+             (vcli maestro set-mode --session {session} --mode a) before submitting"
+        ))),
+        other => Err(VirtuosoError::Execution(format!(
+            "maestro job submit: cannot show that session {session:?} is writable \
+             (the probe said {other:?}); refusing to submit"
+        ))),
+    }
+}
+
+/// Check the client ids involved in a submit against this client's identity.
+///
+/// `current` is this client's resolved id (`resolve_client_id()`:
+/// `VB_CLIENT_ID` → `VB_PROFILE` → hostname → `"default"`). The raw
+/// `VB_PROFILE` is only one input to that resolution and is never compared
+/// on its own — with `VB_CLIENT_ID=prod-abc` and `VB_PROFILE=prod` the
+/// identity is `prod-abc`, and comparing `prod` against the session would
+/// reject every submit.
+///
+/// `session_client_id` is the id the session carries, if it has one.
+/// `recorded` are the client ids of the jobs already recorded for the
+/// session — the store directory is shared by every profile, so those
+/// records are the only record of who owns the session.
+///
+/// A mismatch is refused. The check is never skipped: the recorded ids are
+/// always compared, and the session's own id is compared whenever the
+/// session carries one.
+fn check_client_ids(
+    current: &str,
+    session_client_id: Option<&str>,
+    recorded: &[String],
+) -> Result<()> {
+    if let Some(session_id) = session_client_id {
+        if session_id != current {
+            return Err(VirtuosoError::Execution(format!(
+                "maestro job submit: client id mismatch — the session was opened under client \
+                 id {session_id:?} but this client is {current:?}"
+            )));
+        }
+    }
+    for recorded_id in recorded {
+        if recorded_id != current {
+            return Err(VirtuosoError::Execution(format!(
+                "maestro job submit: client id mismatch — a job on this session was submitted \
+                 under client id {recorded_id:?} but this client is {current:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Record a submit whose outcome could not be determined.
+///
+/// The Spectre child may exist even when the submit could not be confirmed,
+/// so the attempt is written to the store: an invisible simulation is worse
+/// than a record that says "unknown".
+fn record_unknown_submission(
+    store: &MaestroJobStore,
+    session: &str,
+    test: Option<&str>,
+    name: Option<&str>,
+    reason: &str,
+) -> MaestroJob {
+    let mut job = MaestroJob::new(
+        session.to_string(),
+        test.map(String::from),
+        name.map(String::from),
+    );
+    job.status = MaestroJobStatus::Unknown;
+    job.error_message = Some(reason.to_string());
+    job.updated_at = Utc::now();
+    let _ = store.save(&job);
+    job
+}
+
+/// The run directory of the session, if the bridge reports one.
+fn read_run_dir(client: &VirtuosoClient, session: &str) -> Option<String> {
+    let skill = client.maestro.job_run_dir_skill(session);
+    let r = client.execute_skill_unchecked(&skill, None).ok()?;
+    let out = r.output_unquoted().trim();
+    if out.is_empty() || out == "nil" {
+        return None;
+    }
+    Some(out.to_string())
+}
+
+/// The client id the session carries, if it has one.
+fn read_session_client_id(client: &VirtuosoClient, session: &str) -> Option<String> {
+    let skill = client.maestro.session_client_id_skill(session);
+    let r = client.execute_skill_unchecked(&skill, None).ok()?;
+    let out = r.output_unquoted().trim();
+    if out.is_empty() || out == "nil" {
+        return None;
+    }
+    Some(out.to_string())
+}
+
+/// Open the transport used to ask the run host about a run directory.
+///
+/// Returns `None` when no transport can be opened (no remote configured, or
+/// the backend refused). Status derivation then falls back to the local
+/// filesystem and the persisted status.
+fn open_run_host_transport() -> Option<Arc<dyn RemoteTransport>> {
+    let cfg = crate::config::Config::from_env().ok()?;
+    backend::open_transport(&cfg).ok()
+}
+
+/// Whether any of these jobs needs the run host to be asked.
+///
+/// A run directory that exists on this machine is inspected locally, so a
+/// purely local setup never opens a transport.
+fn needs_run_host(jobs: &[MaestroJob]) -> bool {
+    jobs.iter().any(|j| {
+        !MaestroJobStore::is_terminal(j.status)
+            && j.run_dir.as_ref().is_some_and(|d| !Path::new(d).exists())
+    })
+}
+
+/// The shell command that reports the state of run directories.
+///
+/// Emits one line per directory: `<run_dir> <status>`. The status is
+/// `completed` when the canonical end-of-run artefact exists, `running`
+/// while the psf directory is up but the log is not, `failed` when the run
+/// died before the psf directory came up, and `unknown` when nothing is
+/// reachable. The paths are single-quoted so a path with spaces, `;` or
+/// `$()` cannot inject a second command.
+fn run_dir_status_command(run_dirs: &[String]) -> String {
+    let quoted: Vec<String> = run_dirs
+        .iter()
+        .map(|d| format!("'{}'", d.replace('\'', "'\\''")))
+        .collect();
+    format!(
+        "for d in {}; do if [ -f \"$d/psf/spectre.out\" ]; then echo \"$d completed\"; \
+         elif [ -d \"$d/psf\" ]; then echo \"$d running\"; \
+         elif [ -f \"$d/spectre.out\" ]; then echo \"$d failed\"; \
+         else echo \"$d unknown\"; fi; done",
+        quoted.join(" ")
+    )
+}
+
+/// Parse the output of [`run_dir_status_command`].
+fn parse_run_dir_status(output: &str) -> HashMap<String, MaestroJobStatus> {
+    let mut out = HashMap::new();
+    for line in output.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((dir, token)) = line.rsplit_once(' ') else {
+            continue;
+        };
+        out.insert(
+            dir.to_string(),
+            MaestroJobStore::status_from_token(token.trim()),
+        );
+    }
+    out
+}
+
+/// Derive the effective status of every job.
+///
+/// A terminal status is sticky: it is returned unchanged, so a cancelled job
+/// never comes back as completed.
+///
+/// A run directory that exists on this machine is inspected locally. A run
+/// directory that does not exist here lives on the run host, so the host is
+/// asked — the same transport `job_logs` uses. CIW is never contacted.
+fn derive_statuses(
+    jobs: &[MaestroJob],
+    run_host: Option<&dyn RemoteTransport>,
+) -> HashMap<String, MaestroJobStatus> {
+    let mut effective: HashMap<String, MaestroJobStatus> = HashMap::new();
+    let mut remote_dirs: Vec<String> = Vec::new();
+
+    for job in jobs {
+        let status = if MaestroJobStore::is_terminal(job.status) {
+            job.status
+        } else {
+            match job.run_dir.as_ref() {
+                None => job.status,
+                Some(dir) => {
+                    if Path::new(dir).exists() || run_host.is_none() {
+                        MaestroJobStore::derive_status_from_run_dir(job)
+                    } else {
+                        remote_dirs.push(dir.clone());
+                        job.status
+                    }
+                }
+            }
+        };
+        effective.insert(job.job_id.clone(), status);
+    }
+
+    if !remote_dirs.is_empty() {
+        if let Some(ssh) = run_host {
+            let cmd = run_dir_status_command(&remote_dirs);
+            if let Ok(result) = ssh.run_command(&CommandRequest::untimed(&cmd)) {
+                let parsed = parse_run_dir_status(&result.stdout);
+                for job in jobs {
+                    let Some(dir) = job.run_dir.as_ref() else {
+                        continue;
+                    };
+                    if let Some(status) = parsed.get(dir) {
+                        effective.insert(job.job_id.clone(), *status);
+                    }
+                }
+            }
+        }
+    }
+    effective
+}
+
+/// Get the current status of a Maestro job.
+///
+/// The status is derived from the run directory: locally when the run
+/// directory is on this machine, and by asking the run host when it is not.
+/// CIW is never contacted. A terminal status is sticky and is written back
+/// to the store the first time it is observed, so the `--status` filter in
+/// `job_list` sees it too.
+pub fn job_status(job_id: &str) -> Result<Value> {
+    let store = MaestroJobStore::new()?;
+    let job = store
+        .load(job_id)?
+        .ok_or_else(|| VirtuosoError::NotFound(format!("job not found: {job_id}")))?;
+    let run_host = if needs_run_host(std::slice::from_ref(&job)) {
+        open_run_host_transport()
+    } else {
+        None
+    };
+    job_status_in(&store, job_id, run_host.as_deref())
+}
+
+/// The body of [`job_status`], with the store and the run host injected.
+fn job_status_in(
+    store: &MaestroJobStore,
+    job_id: &str,
+    run_host: Option<&dyn RemoteTransport>,
+) -> Result<Value> {
+    let mut job = store
+        .load(job_id)?
+        .ok_or_else(|| VirtuosoError::NotFound(format!("job not found: {job_id}")))?;
+
+    let effective = derive_statuses(std::slice::from_ref(&job), run_host);
+    let status = effective.get(&job.job_id).copied().unwrap_or(job.status);
+
+    if MaestroJobStore::is_terminal(status) && !MaestroJobStore::is_terminal(job.status) {
+        job.status = status;
+        job.updated_at = Utc::now();
+        let _ = store.save(&job);
+    }
+
+    Ok(json!({
+        "job_id": job.job_id,
+        "status": status,
+        "run_id": job.run_id,
+        "run_dir": job.run_dir,
+        "pid": job.pid,
+        "session": job.session,
+        "test": job.test,
+        "error_message": job.error_message,
+        "created_at": job.created_at.to_rfc3339(),
+        "updated_at": job.updated_at.to_rfc3339(),
+    }))
+}
+
+/// List Maestro jobs, newest first.
+///
+/// The status of every row is the **derived** status — what the run host
+/// reports about the run directory — and the `--status` filter runs on that
+/// same status, so a filter and the rows it returns always agree. A
+/// terminal status is persisted the first time it is observed.
+///
+/// Library/cell/view filtering was removed in round 2 — the conservative
+/// stub used `run_dir` substring matching which produced false positives;
+/// round 3 should parse `run_dir/maestro.sdb` (or equivalent) to get
+/// reliable lib/cell/view for each row.
+pub fn job_list(status_filter: Option<&str>) -> Result<Value> {
+    let store = MaestroJobStore::new()?;
+    let jobs = store.list()?;
+    let run_host = if needs_run_host(&jobs) {
+        open_run_host_transport()
+    } else {
+        None
+    };
+    job_list_in(&store, status_filter, run_host.as_deref())
+}
+
+/// The body of [`job_list`], with the store and the run host injected.
+fn job_list_in(
+    store: &MaestroJobStore,
+    status_filter: Option<&str>,
+    run_host: Option<&dyn RemoteTransport>,
+) -> Result<Value> {
+    let status = status_filter.and_then(|s| match s {
+        "pending" => Some(MaestroJobStatus::Pending),
+        "running" => Some(MaestroJobStatus::Running),
+        "completed" => Some(MaestroJobStatus::Completed),
+        "failed" => Some(MaestroJobStatus::Failed),
+        "unknown" => Some(MaestroJobStatus::Unknown),
+        "cancelled" => Some(MaestroJobStatus::Cancelled),
+        _ => None,
+    });
+    let jobs = store.list()?;
+    let effective = derive_statuses(&jobs, run_host);
+
+    for job in &jobs {
+        let derived = effective.get(&job.job_id).copied().unwrap_or(job.status);
+        if MaestroJobStore::is_terminal(derived) && !MaestroJobStore::is_terminal(job.status) {
+            let mut updated = job.clone();
+            updated.status = derived;
+            updated.updated_at = Utc::now();
+            let _ = store.save(&updated);
+        }
+    }
+
+    let rows = MaestroJobStore::filter_by_status(&jobs, &effective, status);
+    let list: Vec<Value> = rows
+        .iter()
+        .map(|j| {
+            let derived = effective.get(&j.job_id).copied().unwrap_or(j.status);
+            json!({
+                "job_id": j.job_id,
+                "status": derived,
+                "run_id": j.run_id,
+                "run_dir": j.run_dir,
+                "session": j.session,
+                "test": j.test,
+                "name": j.name,
+                "created_at": j.created_at.to_rfc3339(),
+            })
+        })
+        .collect();
+    Ok(json!({"jobs": list, "count": list.len()}))
+}
+
+/// Tail the simulation log for a Maestro job.
+///
+/// Reads `<run_dir>/psf/spectre.out` via RemoteTransport download_dir.
+/// Falls back to local file if run_dir is local.
+pub fn job_logs(job_id: &str, tail: Option<usize>) -> Result<Value> {
+    let store = MaestroJobStore::new()?;
+    let job = store
+        .load(job_id)?
+        .ok_or_else(|| VirtuosoError::NotFound(format!("job not found: {job_id}")))?;
+
+    let run_dir = job
+        .run_dir
+        .as_ref()
+        .ok_or_else(|| VirtuosoError::Execution("job has no run_dir set".into()))?;
+
+    let n = tail.unwrap_or(100);
+
+    let local_path = std::path::Path::new(run_dir);
+    if local_path.exists() {
+        let log_path = local_path.join("psf").join("spectre.out");
+        if !log_path.exists() {
+            return Err(VirtuosoError::NotFound(format!("{}", log_path.display())));
+        }
+        let content = std::fs::read_to_string(&log_path)?;
+        let lines: Vec<&str> = content.lines().rev().take(n).collect();
+        let tail_lines: Vec<String> = lines.into_iter().rev().map(String::from).collect();
+        return Ok(json!({
+            "job_id": job_id,
+            "run_dir": run_dir,
+            "source": "local",
+            "tail_lines": tail_lines,
+            "count": tail_lines.len(),
+        }));
+    }
+
+    let cfg = crate::config::Config::from_env()
+        .map_err(|e| VirtuosoError::Config(format!("Config::from_env: {e}")))?;
+    let ssh: Arc<dyn RemoteTransport> = backend::open_transport(&cfg)
+        .map_err(|e| VirtuosoError::Connection(format!("transport: {e}")))?;
+
+    let remote_log = format!("{run_dir}/psf/spectre.out");
+    let tail_cmd = format!("tail -n {n} '{}'", remote_log.replace('\'', "'\\''"));
+    let req = CommandRequest::untimed(&tail_cmd);
+    let result = ssh
+        .run_command(&req)
+        .map_err(|e| VirtuosoError::Ssh(format!("remote tail: {e}")))?;
+
+    let tail_lines: Vec<String> = result.stdout.lines().map(String::from).collect();
+
+    Ok(json!({
+        "job_id": job_id,
+        "run_dir": run_dir,
+        "source": "remote",
+        "tail_lines": tail_lines,
+        "count": tail_lines.len(),
+    }))
+}
+
+/// Cancel a Maestro simulation job.
+///
+/// The cancel is **session-wide**: `maeCloseSession` closes the whole
+/// Maestro session, so every other job in that session is terminated with
+/// it and unsaved state in the session is lost. There is no per-run cancel
+/// in this path, and the returned JSON says so.
+///
+/// A job that has already reached a terminal state is refused: there is
+/// nothing left to cancel, and closing the session would terminate work
+/// that has already finished.
+///
+/// Does NOT kill the Virtuoso process — Maestro kills its own Spectre
+/// children.
+pub fn job_cancel(job_id: &str) -> Result<Value> {
+    let store = MaestroJobStore::new()?;
+    let job = store
+        .load(job_id)?
+        .ok_or_else(|| VirtuosoError::NotFound(format!("job not found: {job_id}")))?;
+    let run_host = if needs_run_host(std::slice::from_ref(&job)) {
+        open_run_host_transport()
+    } else {
+        None
+    };
+    job_cancel_in(&store, job_id, run_host.as_deref())
+}
+
+/// The body of [`job_cancel`], with the store and the run host injected.
+fn job_cancel_in(
+    store: &MaestroJobStore,
+    job_id: &str,
+    run_host: Option<&dyn RemoteTransport>,
+) -> Result<Value> {
+    let mut job = store
+        .load(job_id)?
+        .ok_or_else(|| VirtuosoError::NotFound(format!("job not found: {job_id}")))?;
+
+    let effective = derive_statuses(std::slice::from_ref(&job), run_host);
+    let status = effective.get(&job.job_id).copied().unwrap_or(job.status);
+    if MaestroJobStore::is_terminal(status) {
+        return Err(VirtuosoError::Execution(format!(
+            "maestro job cancel: job {job_id} already finished (status={status:?}); there is \
+             nothing to cancel"
+        )));
+    }
+
+    let client = VirtuosoClient::from_env()?;
+    let skill = client.maestro.close_session(&job.session);
+    let r = client.execute_skill(&skill, None)?;
+    if !r.ok() {
+        return Err(VirtuosoError::Execution(format!(
+            "maestro job cancel: maeCloseSession failed for session {}",
+            job.session
+        )));
+    }
+    let session_closed = r.skill_ok();
+
+    job.status = MaestroJobStatus::Cancelled;
+    job.updated_at = Utc::now();
+    store.save(&job)?;
+
+    Ok(json!({
+        "job_id": job.job_id,
+        "status": "cancelled",
+        "session": job.session,
+        "scope": "session",
+        "session_closed": session_closed,
+        "warning": "maeCloseSession closes the WHOLE Maestro session: every other job in the \
+                    session was terminated with it and unsaved session state was lost.",
+    }))
 }
 
 #[cfg(test)]
@@ -1920,7 +2605,6 @@ mod tests {
 
     #[test]
     fn tokenizer_with_backslash_escape_in_string() {
-        // SKILL octal escape \256 for ® char — must not confuse the tokenizer
         let input = r#"("Virtuoso\256 ADE Explorer Editing: LIB CELL V" "fnxSession0")"#;
         let tokens = parse_skill_list_top_level(input);
         assert_eq!(tokens.len(), 2, "{tokens:?}");
@@ -1931,6 +2615,61 @@ mod tests {
     fn tokenizer_empty_list() {
         assert_eq!(parse_skill_list_top_level("nil"), vec![] as Vec<String>);
         assert_eq!(parse_skill_list_top_level("()"), vec![] as Vec<String>);
+    }
+
+    // --- Maestro --session classification ---------------------------------
+    //
+    // A Maestro command's --session may name either namespace. The three
+    // cases below are the whole contract:
+    //   1. bridge session id  → selects the Virtuoso instance (VB_SESSION)
+    //   2. fnxSessionN        → Maestro session only, never VB_SESSION
+    //   3. anything else      → hard error, never a silent guess
+
+    #[test]
+    fn session_arg_bridge_shape_selects_virtuoso() {
+        assert_eq!(
+            classify_session_arg("xunipc-userone-38371"),
+            SessionArgKind::Bridge
+        );
+        assert_eq!(
+            classify_session_arg("my-host-userone-38371"),
+            SessionArgKind::Bridge
+        );
+        assert_eq!(
+            resolve_maestro_session_env("xunipc-userone-38371"),
+            Ok(Some("xunipc-userone-38371".to_string()))
+        );
+    }
+
+    #[test]
+    fn session_arg_fnx_session_is_maestro_only() {
+        assert_eq!(classify_session_arg("fnxSession0"), SessionArgKind::Maestro);
+        assert_eq!(classify_session_arg("fnxSession4"), SessionArgKind::Maestro);
+        assert_eq!(resolve_maestro_session_env("fnxSession0"), Ok(None));
+        assert_eq!(resolve_maestro_session_env("fnxSession4"), Ok(None));
+    }
+
+    #[test]
+    fn session_arg_unknown_is_rejected_with_actionable_message() {
+        assert_eq!(classify_session_arg("mystery"), SessionArgKind::Unknown);
+        let err = resolve_maestro_session_env("mystery").unwrap_err();
+        assert!(err.contains("VB_SESSION"), "{err}");
+        assert!(err.contains("fnxSession"), "{err}");
+        assert!(!err.contains("Use --session"), "{err}");
+    }
+
+    #[test]
+    fn session_arg_empty_or_partial_is_unknown() {
+        assert_eq!(classify_session_arg(""), SessionArgKind::Unknown);
+        assert_eq!(classify_session_arg("   "), SessionArgKind::Unknown);
+        assert_eq!(
+            classify_session_arg("userone-38371"),
+            SessionArgKind::Unknown
+        );
+        assert_eq!(
+            classify_session_arg("xunipc-userone-0"),
+            SessionArgKind::Unknown
+        );
     }
 
     #[test]
@@ -1970,7 +2709,6 @@ mod tests {
 
     #[test]
     fn corner_remote_path_has_no_user_fragments() {
-        // Suffix is UUIDv4 hex — never derived from caller input.
         for _ in 0..16 {
             let p = corner_netlist_remote_path();
             assert!(!p.contains(".."), "no parent traversal: {p}");
@@ -2008,19 +2746,12 @@ mod tests {
 
     #[test]
     fn corner_mkdir_command_quotes_remote_dir_with_shell_metachars() {
-        // A user name / test / corner with shell metachars must still produce
-        // a quoted, injectable-safe mkdir command. The path itself is not
-        // derived from user input here, but the helper test ensures the
-        // quoting is engaged even when the value contains `;`, spaces, and quotes.
         let bad = "/tmp/would rm -rf /; touch pwned 'owned' \"q\"";
         let cmd = corner_netlist_mkdir_command(bad);
         assert!(cmd.starts_with("mkdir -p "), "{cmd}");
         let q = shell_quote(bad);
-        // q itself must contain single quotes
         assert!(q.contains('\''), "shell_quote must produce quotes: {q}");
-        // The cmd must embed the quoted form (so the raw `bad` does NOT appear)
         assert!(cmd.contains(&q), "command should embed quoted form: {cmd}");
-        // Defensive: ensure the unquoted version of the user value is gone.
         assert!(
             !cmd.contains(bad),
             "unquoted user value leaked into command: {cmd}"
@@ -2031,23 +2762,18 @@ mod tests {
     fn corner_verify_command_uses_find_mindepth_not_ls() {
         let cmd = corner_netlist_verify_command("/tmp/x");
         assert!(cmd.starts_with("find "), "{cmd}");
-        // Per spec:
-        //   find <quoted> -mindepth 1 -type f -size +0c -print -quit
         assert!(cmd.contains(" -mindepth 1"), "{cmd}");
         assert!(cmd.contains(" -type f"), "{cmd}");
         assert!(cmd.contains(" -size +0c"), "{cmd}");
         assert!(cmd.contains(" -print"), "{cmd}");
         assert!(cmd.contains(" -quit"), "{cmd}");
-        // MUST NOT use `ls -la` — the spec explicitly forbids it.
         assert!(!cmd.contains("ls "), "must not use ls: {cmd}");
         assert!(
             !cmd.contains("ls -la"),
             "must not use ls -la per spec: {cmd}"
         );
         assert!(!cmd.contains("-la"), "must not use any -la flag: {cmd}");
-        // Quote the remote dir
         assert!(cmd.contains(&shell_quote("/tmp/x")), "{cmd}");
-        // Quoted remote dir must appear before any flag
         let q = shell_quote("/tmp/x");
         let pos_q = cmd.find(&q).expect("quoted dir in cmd");
         let pos_mindepth = cmd.find(" -mindepth ").expect("-mindepth flag");
@@ -2056,16 +2782,9 @@ mod tests {
 
     #[test]
     fn corner_verify_command_quotes_remote_dir_with_metachars() {
-        // A user-controlled remote dir (with shell metachars) must be
-        // safely shell-quoted before find touches it.
         let path = "/tmp/x; rm -rf / 'owned' \"q\"";
         let quoted = shell_quote(path);
         let cmd = corner_netlist_verify_command(path);
-        // Exact-form contract: nothing else can be appended to the find argument.
-        // This alone proves the builder uses the `shell_quote` helper; any further
-        // assertion about its specific framing must be derived from the helper
-        // implementation in `src/transport/ssh.rs` and its existing tests there,
-        // not from a guessed quote style.
         assert_eq!(
             cmd,
             format!("find {quoted} -mindepth 1 -type f -size +0c -print -quit")
@@ -2077,11 +2796,6 @@ mod tests {
         let path = "/tmp/x; rm -rf /";
         let quoted = shell_quote(path);
         let cmd = corner_netlist_cleanup_command(path);
-        // Exact-form contract. This alone proves the builder uses the
-        // `shell_quote` helper; any further assertion about its specific
-        // framing must be derived from the helper implementation in
-        // `src/transport/ssh.rs` and its existing tests there, not from
-        // a guessed quote style.
         assert_eq!(cmd, format!("rm -rf {quoted}"));
     }
 
@@ -2090,8 +2804,6 @@ mod tests {
         assert!(!remote_dir_has_entries(""));
         assert!(!remote_dir_has_entries("\n"));
         assert!(!remote_dir_has_entries("   \n   \n"));
-        // `find` on an empty dir still prints the root itself by default;
-        // `-mindepth 1` ensures it prints nothing when nothing is present.
         assert!(!remote_dir_has_entries("\n\n"));
     }
 
@@ -2104,10 +2816,6 @@ mod tests {
 
     #[test]
     fn cleanup_strategy_independent_of_other_helpers() {
-        // The cleanup helper must produce a self-contained, runnable command
-        // regardless of the state of mkdir/verify commands. Failure paths in
-        // the export flow keep the remote dir alive; we verify that by
-        // confirming the helpers are pure (don't share mutable state).
         let dir1 = corner_netlist_remote_path();
         let dir2 = corner_netlist_remote_path();
         assert_ne!(dir1, dir2);
@@ -2115,7 +2823,6 @@ mod tests {
         let c2 = corner_netlist_cleanup_command(&dir2);
         assert!(c1.contains(&dir1) || c1.contains(&shell_quote(&dir1)));
         assert!(c2.contains(&dir2) || c2.contains(&shell_quote(&dir2)));
-        // The two cleanup commands must be independent (c1 does NOT mention c2's dir).
         assert!(
             !c1.contains(&dir2) && !c1.contains(&shell_quote(&dir2)),
             "cleanup cmd for dir1 must not target dir2: {c1}"
@@ -2145,22 +2852,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn enumerate_local_files_skips_symlinks_no_follow_no_include() {
-        // `enumerate_local_files` must use `symlink_metadata` so it
-        // does NOT follow symlinks. We prove this by:
-        //   1. placing an ordinary real file inside the enumeration root
-        //      (so we can prove the real file is still included),
-        //   2. placing a symlink at the root that points to an outside
-        //      FILE (its contents must never be read or enumerated),
-        //   3. placing a symlink at the root that points to an outside
-        //      DIRECTORY whose subtree contains a sentinel file (the
-        //      subtree must never be entered or enumerated),
-        // and asserting that the only entry returned is the real file.
-
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
 
-        // Outside target files that must NEVER appear in the result, even
-        // if the walker accidentally followed a symlink.
         std::fs::write(outside.path().join("outside_file.txt"), b"OUTSIDE FILE").unwrap();
         std::fs::create_dir_all(outside.path().join("outside_dir/sub")).unwrap();
         std::fs::write(
@@ -2187,13 +2881,10 @@ mod tests {
 
         let entries = enumerate_local_files(root.path());
 
-        // The real file must be included…
         assert!(
             entries.iter().any(|e| e == "real.txt"),
             "real file must be enumerated: {entries:?}"
         );
-        // …and NO entry from the outside targets must appear, including
-        // the symlink names themselves and any path under them.
         for e in &entries {
             assert!(
                 e != "link_file" && e != "link_dir",
@@ -2214,15 +2905,12 @@ mod tests {
                 "no entry from outside targets may leak: {e}"
             );
         }
-        // Tight size assertion: exactly the real file.
         assert_eq!(
             entries,
             vec!["real.txt".to_string()],
             "only the real file must be enumerated; got {entries:?}"
         );
 
-        // Provenance: the outside targets are untouched (the walker
-        // could not have read or followed them).
         assert_eq!(
             std::fs::read(outside.path().join("outside_file.txt")).unwrap(),
             b"OUTSIDE FILE"
@@ -2255,16 +2943,11 @@ mod tests {
             result.is_ok(),
             "nonexistent path should be allowed: {result:?}"
         );
-        // The returned path must round-trip exactly.
         assert_eq!(result.unwrap(), candidate);
     }
 
     #[test]
     fn validate_output_dir_existing_empty_dir_is_rejected_with_conflict() {
-        // Per the must-not-exist contract, even an existing EMPTY directory
-        // is rejected by the preflight. The atomic rename would otherwise
-        // fail at publish time (EEXIST / ENOTEMPTY); surfacing it up front
-        // lets the operator decide whether to remove it first.
         let tmp = tempfile::tempdir().unwrap();
         let empty = tmp.path().join("empty");
         std::fs::create_dir(&empty).unwrap();
@@ -2279,8 +2962,6 @@ mod tests {
             msg.contains("already exists") || msg.contains("refusing to overwrite"),
             "error must explain refusal: {msg}"
         );
-        // The empty directory must remain on disk byte-for-byte (no
-        // side effects from validation).
         assert!(empty.is_dir(), "empty dir must be preserved");
         assert_eq!(
             std::fs::read_dir(&empty).unwrap().count(),
@@ -2298,7 +2979,6 @@ mod tests {
         std::fs::write(busy.join("existing.txt"), b"DO NOT TOUCH").unwrap();
         let err = validate_output_dir_for_download(busy.to_str().unwrap())
             .expect_err("nonempty dir must be rejected");
-        // Must use the Conflict variant (preserves exit code CONFLICT).
         assert!(
             matches!(err, VirtuosoError::Conflict(_)),
             "expected Conflict variant, got {err:?}"
@@ -2309,8 +2989,6 @@ mod tests {
                 && msg.contains("preserved"),
             "error message must explain refusal + preservation: {msg}"
         );
-        // Contents must be preserved byte-for-byte (NO remote side
-        // effect happened, but also nothing on disk changed).
         let contents = std::fs::read(busy.join("existing.txt")).unwrap();
         assert_eq!(
             contents, b"DO NOT TOUCH",
@@ -2334,17 +3012,11 @@ mod tests {
             msg.contains("not a directory"),
             "error must explain non-directory: {msg}"
         );
-        // File contents preserved.
         assert_eq!(std::fs::read(&file).unwrap(), b"data");
     }
 
     #[test]
     fn validate_output_dir_does_not_touch_remote() {
-        // The validator must be a pure helper: it never invokes any
-        // network, SSH, or SKILL. We verify that indirectly by checking
-        // the helper ignores env vars and only inspects local metadata —
-        // it succeeds for a fresh nonexistent path under a tmpdir without
-        // touching any SSH config.
         let tmp = tempfile::tempdir().unwrap();
         let candidate = tmp.path().join("nope");
         let res = validate_output_dir_for_download(candidate.to_str().unwrap());
@@ -2371,7 +3043,6 @@ mod tests {
         assert!(msg.contains("nil"), "original failure survives: {msg}");
         assert!(msg.contains("SFE-30"), "log tail is carried back: {msg}");
         assert!(msg.contains("/tmp/d"), "says where it read from: {msg}");
-        // And it must have asked for logs, not listed the whole dir.
         let cmds = t.commands.lock().unwrap();
         assert!(cmds[0].contains("*.log"), "{cmds:?}");
     }
@@ -2444,7 +3115,6 @@ mod tests {
         );
         assert!(msg.ends_with("nil\nhint"), "{msg}");
 
-        // Ssh keeps its own variant — the exit code depends on it.
         let e = append_diagnostic(VirtuosoError::Ssh("denied".into()), "hint");
         assert!(matches!(e, VirtuosoError::Ssh(_)), "{e}");
     }
@@ -2499,13 +3169,6 @@ mod tests {
 
     #[test]
     fn with_remote_dir_context_converts_timeout_to_timeout_with_context() {
-        // `Timeout(secs)` carries no context, so `with_remote_dir_context`
-        // MUST convert it into `TimeoutWithContext(secs, remote_dir)` so
-        // the operator can correlate the timeout with the preserved
-        // remote artifacts. The Timeout-family exit-code / error_type /
-        // retryable semantics are preserved by `TimeoutWithContext`,
-        // which is why the conversion — not flattening — is the right
-        // choice.
         let e = with_remote_dir_context(VirtuosoError::Timeout(42), "/tmp/x");
         match e {
             VirtuosoError::TimeoutWithContext(secs, ctx) => {
@@ -2521,9 +3184,6 @@ mod tests {
 
     #[test]
     fn with_remote_dir_context_appends_remote_dir_to_existing_timeout_context() {
-        // An existing `TimeoutWithContext` that does NOT already mention
-        // this remote_dir must get the standard `remote_dir=…` suffix
-        // appended exactly once. The original context is preserved.
         let original = VirtuosoError::TimeoutWithContext(7, "dial timeout".into());
         let e = with_remote_dir_context(original, "/tmp/y");
         match e {
@@ -2544,9 +3204,6 @@ mod tests {
 
     #[test]
     fn with_remote_dir_context_does_not_duplicate_remote_dir_in_timeout_context() {
-        // If the existing context ALREADY contains the same
-        // `remote_dir=…` marker (e.g. from an earlier wrapping), the
-        // second wrap must NOT introduce a duplicate occurrence.
         let original = VirtuosoError::TimeoutWithContext(
             9,
             "connect refused; netlist artifacts preserved at remote_dir=/tmp/dedupe".into(),
@@ -2629,11 +3286,6 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn atomic_publish_nonexistent_target_publishes_nested_tree_and_staging_disappears() {
-        // The staging tree is constructed under a sibling of the (not yet
-        // existing) target so the rename is single-filesystem — exactly
-        // what production does. Target must NOT exist; atomic_publish
-        // materializes it. After publish, staging MUST be gone (it has
-        // been renamed) and output MUST contain the full nested tree.
         let parent = tempfile::tempdir().unwrap();
         let target = parent.path().join("netlist_target");
         let staging = parent.path().join(format!(
@@ -2648,14 +3300,12 @@ mod tests {
         let res = atomic_publish_no_replace(&staging, &target, "/tmp/rd_atom_ok");
         assert!(res.is_ok(), "atomic publish must succeed: {res:?}");
 
-        // Staging has been consumed by the rename and MUST be gone.
         assert!(
             !staging.exists(),
             "staging dir must disappear after a successful publish; \
              still present at {}",
             staging.display()
         );
-        // Output materialized with full nested tree.
         assert!(target.is_dir(), "target must now be a directory");
         assert_eq!(
             std::fs::read(target.join("top.txt")).unwrap(),
@@ -2672,9 +3322,6 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn atomic_publish_existing_empty_directory_is_conflict_and_preserved() {
-        // The preflight already rejects existing empty dirs, but the
-        // publish step itself MUST also refuse (publish is the
-        // authoritative guard) and preserve the empty directory.
         let parent = tempfile::tempdir().unwrap();
         let target = parent.path().join("existing_empty");
         std::fs::create_dir(&target).unwrap();
@@ -2696,14 +3343,12 @@ mod tests {
             err.to_string().contains("/tmp/rd_atom_empty"),
             "Conflict error must include remote_dir context: {err}"
         );
-        // Empty target still on disk, still empty.
         assert!(target.is_dir(), "empty target must remain");
         assert_eq!(
             std::fs::read_dir(&target).unwrap().count(),
             0,
             "empty target must stay empty"
         );
-        // Staging NOT consumed on failure.
         assert!(
             staging.exists(),
             "staging must survive a Conflict so the caller can clean it up"
@@ -2737,7 +3382,6 @@ mod tests {
             err.to_string().contains("/tmp/rd_atom_busy"),
             "Conflict error must include remote_dir context: {err}"
         );
-        // Every byte preserved.
         assert_eq!(
             std::fs::read(target.join("existing.txt")).unwrap(),
             b"DO NOT TOUCH"
@@ -2746,15 +3390,12 @@ mod tests {
             std::fs::read(target.join("another.txt")).unwrap(),
             b"PRESERVE"
         );
-        // Staging NOT consumed on failure.
         assert!(staging.exists(), "staging must survive a Conflict");
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn atomic_publish_existing_file_is_conflict_and_exact_bytes_preserved() {
-        // Destination is a regular file at the same path. Publish MUST
-        // refuse and the file's exact bytes must survive.
         let parent = tempfile::tempdir().unwrap();
         let target = parent.path().join("destination_file");
         std::fs::write(&target, b"ORIGINAL-12345").unwrap();
@@ -2777,7 +3418,6 @@ mod tests {
             err.to_string().contains("/tmp/rd_atom_file"),
             "Conflict error must include remote_dir context: {err}"
         );
-        // Exact bytes preserved (no truncation, no overwrite).
         assert_eq!(
             std::fs::read(&target).unwrap(),
             b"ORIGINAL-12345",
@@ -2789,23 +3429,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn atomic_publish_unix_destination_is_symlink_returns_conflict_without_following() {
-        // On Unix, if the destination is itself a symlink (e.g. a
-        // dangling one, or one whose target the operator does NOT want
-        // touched), the atomic rename MUST surface Conflict and MUST
-        // NOT follow the link to clobber the target. We use a real
-        // sentinel directory as the symlink target — if the publish
-        // accidentally followed the link, the sentinel contents would
-        // be clobbered.
         use std::os::unix::fs::symlink;
 
         let parent = tempfile::tempdir().unwrap();
         let real_target = tempfile::tempdir().unwrap();
-        // Sentinel inside the symlink target that MUST NOT be touched.
         std::fs::write(real_target.path().join("sentinel"), b"DO NOT TOUCH").unwrap();
 
-        // Build a parent whose only top-level entry is a symlink
-        // pointing at real_target.path(). The publish target is that
-        // symlink itself.
         let link = parent.path().join("dest_link");
         symlink(real_target.path(), &link).unwrap();
 
@@ -2827,36 +3456,23 @@ mod tests {
             err.to_string().contains("/tmp/rd_atom_symlink"),
             "Conflict error must include remote_dir context: {err}"
         );
-        // Sentinel inside the symlink target must remain untouched —
-        // proves we never followed the link.
         assert_eq!(
             std::fs::read(real_target.path().join("sentinel")).unwrap(),
             b"DO NOT TOUCH"
         );
-        // Staging NOT consumed on failure.
         assert!(staging.exists(), "staging must survive a Conflict");
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn atomic_publish_race_target_created_after_preflight_succeeds_is_conflict() {
-        // Race simulation:
-        //   1. `validate_output_dir_for_download` runs while target is
-        //      absent → returns Ok.
-        //   2. Between the preflight and the atomic rename, something
-        //      else (the operator, another tool, a parallel job)
-        //      materializes the destination.
-        //   3. The atomic rename MUST surface Conflict and the bytes
-        //      the racer just wrote MUST survive.
         let parent = tempfile::tempdir().unwrap();
         let target = parent.path().join("racey");
         assert!(!target.exists(), "precondition: target must not exist");
 
-        // (1) Preflight accepts the absent path.
         let pre = validate_output_dir_for_download(target.to_str().unwrap());
         assert!(pre.is_ok(), "preflight must accept absent target: {pre:?}");
 
-        // Build staging as a sibling so the rename is single-filesystem.
         let staging = parent.path().join(format!(
             "{}{}",
             CORNER_NETLIST_STAGING_PREFIX,
@@ -2865,11 +3481,9 @@ mod tests {
         std::fs::create_dir(&staging).unwrap();
         std::fs::write(staging.join("data.txt"), b"NEW").unwrap();
 
-        // (2) Racer creates the destination between preflight and publish.
         std::fs::write(&target, b"WRITTEN BY RACER").unwrap();
         assert!(target.exists(), "precondition: racer materialized target");
 
-        // (3) Atomic rename fires; the racer's bytes MUST survive.
         let err = atomic_publish_no_replace(&staging, &target, "/tmp/rd_atom_race")
             .expect_err("rename must conflict when target appears mid-flight");
         assert!(
@@ -2880,33 +3494,22 @@ mod tests {
             err.to_string().contains("/tmp/rd_atom_race"),
             "Conflict error must include remote_dir context: {err}"
         );
-        // Racer's bytes preserved byte-for-byte.
         assert_eq!(
             std::fs::read(&target).unwrap(),
             b"WRITTEN BY RACER",
             "racer-written target bytes must be preserved"
         );
-        // Staging NOT consumed.
         assert!(
             staging.exists(),
             "staging must survive a Conflict for caller cleanup"
         );
     }
 
-    // ── validate_staging_recursive ─────────────────────────────────
-    //
-    // The validator uses `symlink_metadata` so it must NEVER follow
-    // links. We assert that a symlink at any level is rejected up
-    // front, and that the target's contents are NOT touched (i.e. no
-    // accidental follow could have occurred).
-
     #[cfg(unix)]
     #[test]
     fn validate_staging_recursive_rejects_staging_file_symlink_without_following() {
         use std::os::unix::fs::symlink;
         let staging = tempfile::tempdir().unwrap();
-        // Outside target that validate MUST NOT read or modify; if it
-        // had followed the symlink, the content would be read.
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("target_file"), b"OUTSIDE").unwrap();
 
@@ -2923,7 +3526,6 @@ mod tests {
             err.to_string().contains("symlink") || err.to_string().contains("link"),
             "error must explain the symlink refusal: {err}"
         );
-        // Target still intact — proves we never followed the link.
         assert_eq!(
             std::fs::read(outside.path().join("target_file")).unwrap(),
             b"OUTSIDE"
@@ -2935,13 +3537,9 @@ mod tests {
     fn validate_staging_recursive_rejects_staging_directory_symlink_without_following() {
         use std::os::unix::fs::symlink;
         let staging = tempfile::tempdir().unwrap();
-        // Outside directory that the validator must never enter.
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("outside.txt"), b"OUTSIDE").unwrap();
 
-        // Place a non-empty regular file so validate does not hit the
-        // "no non-empty regular file" branch before reaching the
-        // symlink — we want to specifically exercise the symlink branch.
         std::fs::write(staging.path().join("ok.txt"), b"x").unwrap();
         let sub_link = staging.path().join("sub");
         symlink(outside.path(), &sub_link).unwrap();
@@ -2952,7 +3550,6 @@ mod tests {
             matches!(err, VirtuosoError::Ssh(_)),
             "expected Ssh variant for symlink rejection, got {err:?}"
         );
-        // Outside sentinel still intact — proves we never followed.
         assert_eq!(
             std::fs::read(outside.path().join("outside.txt")).unwrap(),
             b"OUTSIDE"
@@ -2961,9 +3558,6 @@ mod tests {
 
     #[test]
     fn validate_staging_recursive_rejects_zero_byte_only_staging() {
-        // A staging tree that has ONLY zero-byte regular files (and
-        // possibly empty directories) must be rejected. This mirrors
-        // the remote `find -size +0c` contract.
         let staging = tempfile::tempdir().unwrap();
         std::fs::write(staging.path().join("placeholder"), b"").unwrap();
         std::fs::create_dir(staging.path().join("empty_subdir")).unwrap();
@@ -3007,10 +3601,6 @@ mod tests {
 
     #[test]
     fn staging_guard_removes_own_valid_prefix_path_in_expected_parent_on_drop() {
-        // The happy path: leaf starts with the controlled prefix AND
-        // the suffix is exactly 32 lowercase hex chars AND the parent
-        // matches the parent the guard was constructed for. The guard
-        // MUST remove it on drop.
         let parent = tempfile::tempdir().unwrap();
         let path = make_valid_staging_path(parent.path());
         std::fs::write(path.join("marker"), b"data").unwrap();
@@ -3018,7 +3608,6 @@ mod tests {
 
         {
             let _guard = StagingGuard::new(path.clone(), path.parent().unwrap().to_path_buf());
-            // Drop at end of scope.
         }
         assert!(
             !path.exists(),
@@ -3029,9 +3618,6 @@ mod tests {
 
     #[test]
     fn staging_guard_refuses_to_delete_path_with_invalid_prefix() {
-        // Construct a path whose leaf name does NOT start with the
-        // controlled prefix. The guard's prefix check must save the
-        // day — the directory and its contents must remain intact.
         let parent = tempfile::tempdir().unwrap();
         let invalid = parent.path().join(format!(
             "vcli_NOT_A_STAGING_DIR_{}",
@@ -3047,7 +3633,6 @@ mod tests {
         {
             let _guard =
                 StagingGuard::new(invalid.clone(), invalid.parent().unwrap().to_path_buf());
-            // Drop at end of scope; guard must NOT touch this path.
         }
         assert!(
             invalid.exists(),
@@ -3059,14 +3644,11 @@ mod tests {
             b"DO NOT DELETE"
         );
 
-        // Cleanup: do it manually since the guard refused.
         let _ = std::fs::remove_dir_all(&invalid);
     }
 
     #[test]
     fn staging_guard_refuses_to_delete_path_with_wrong_suffix_length() {
-        // The leaf name has the right prefix but the suffix is NOT
-        // 32 chars. Both shorter and longer suffixes must be refused.
         let parent = tempfile::tempdir().unwrap();
         for suffix in [
             // Too short.
@@ -3084,7 +3666,6 @@ mod tests {
 
             {
                 let _guard = StagingGuard::new(bad.clone(), bad.parent().unwrap().to_path_buf());
-                // Drop at end of scope; guard must NOT touch this path.
             }
             assert!(
                 bad.exists(),
@@ -3100,9 +3681,6 @@ mod tests {
 
     #[test]
     fn staging_guard_refuses_to_delete_path_with_nonhex_suffix() {
-        // The leaf name has the right prefix and the right length but
-        // the suffix contains a non-hex char (`g` is not in [0-9a-f]).
-        // The guard's hex check MUST save the day.
         let parent = tempfile::tempdir().unwrap();
         let bad = parent.path().join(format!(
             "{}g{}",
@@ -3127,10 +3705,6 @@ mod tests {
 
     #[test]
     fn staging_guard_refuses_to_delete_path_with_uppercase_hex_suffix() {
-        // The leaf name has the right prefix and length but the
-        // suffix is uppercase hex (`A` instead of `a`). The guard's
-        // lowercase-only hex check MUST save the day so a tampered
-        // or non-UUID leaf is never confused with our own.
         let parent = tempfile::tempdir().unwrap();
         let bad = parent.path().join(format!(
             "{}{}",
@@ -3155,24 +3729,14 @@ mod tests {
 
     #[test]
     fn staging_guard_refuses_to_delete_path_in_wrong_parent() {
-        // The leaf name has the right prefix, length, and lowercase
-        // hex suffix — BUT the guard was constructed with a parent
-        // that does NOT match the path's actual parent. The guard's
-        // same-parent check MUST refuse to remove it.
         let original_parent = tempfile::tempdir().unwrap();
         let other_parent = tempfile::tempdir().unwrap();
 
-        // Build a valid staging-shaped path under `original_parent`.
         let path = make_valid_staging_path(original_parent.path());
         std::fs::write(path.join("marker"), b"KEEP").unwrap();
         assert!(path.exists(), "precondition: path must exist");
 
         {
-            // Construct the guard with a DIFFERENT expected parent
-            // (one that does NOT match the path's actual parent).
-            // The guard's same-parent check must refuse to remove it
-            // on drop because `path.parent()` (original_parent) !=
-            // `other_parent`.
             let _guard = StagingGuard::new(path.clone(), other_parent.path().to_path_buf());
         }
         assert!(
@@ -3183,7 +3747,6 @@ mod tests {
         );
         assert_eq!(std::fs::read(path.join("marker")).unwrap(), b"KEEP");
 
-        // Cleanup: do it manually since the guard refused.
         let _ = std::fs::remove_dir_all(&path);
     }
 
@@ -3199,7 +3762,6 @@ mod tests {
         let output = std::path::Path::new("/tmp/some/operator_supplied/dir");
         let staging = corner_netlist_staging_path(output);
 
-        // Sibling: same parent as output.
         assert_eq!(
             staging.parent(),
             output.parent(),
@@ -3217,7 +3779,6 @@ mod tests {
             "staging leaf '{leaf}' must start with the hidden prefix '{CORNER_NETLIST_STAGING_PREFIX}'"
         );
 
-        // Suffix is exactly 32 lowercase hex chars (UUIDv4 simple).
         let suffix = &leaf[CORNER_NETLIST_STAGING_PREFIX.len()..];
         assert_eq!(
             suffix.len(),
@@ -3229,11 +3790,6 @@ mod tests {
             "suffix must be lowercase hex only; got {suffix:?}"
         );
 
-        // No fragment of the user-supplied output basename may appear
-        // anywhere in the staging leaf. The user could pass any string
-        // as the `output_dir` basename; the staging leaf must NOT be
-        // derivable from it (so a malicious or accidental user value
-        // can never shadow or collide with staging).
         let user_basename = output
             .file_name()
             .and_then(|n| n.to_str())
@@ -3243,9 +3799,6 @@ mod tests {
             "staging leaf '{leaf}' must NOT contain the user basename \
              '{user_basename}'"
         );
-        // Defensive: even when the user basename is also a hex string,
-        // the staging leaf has the hidden prefix so the basename alone
-        // could not match. This holds here because the prefix is fixed.
         assert!(
             !leaf.ends_with(user_basename),
             "staging leaf '{leaf}' must NOT end with the user basename"
@@ -3254,9 +3807,6 @@ mod tests {
 
     #[test]
     fn corner_netlist_staging_path_is_unique_across_many_calls() {
-        // Same as the remote path uniqueness contract: collisions have
-        // probability ~2^-122 across UUIDv4 calls. 256 calls is plenty
-        // to detect any regression that re-uses a suffix.
         let output = std::path::Path::new("/tmp/dir");
         let mut seen = std::collections::HashSet::new();
         for _ in 0..256 {
@@ -3268,5 +3818,341 @@ mod tests {
             );
         }
         assert_eq!(seen.len(), 256);
+    }
+
+    // ========================================================================
+    // Persistent Maestro jobs
+    // ========================================================================
+
+    use crate::transport::contract::{
+        CommandResult, Deadline, DownloadDirRequest, DownloadFileRequest, TransportError,
+        UploadFileRequest, UploadTextRequest,
+    };
+
+    /// A fake run host: answers the status probe with a canned reply and
+    /// records the commands it was asked to run.
+    struct FakeRunHost {
+        stdout: String,
+        commands: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeRunHost {
+        fn new(stdout: &str) -> Self {
+            Self {
+                stdout: stdout.to_string(),
+                commands: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn commands(&self) -> Vec<String> {
+            self.commands.lock().unwrap().clone()
+        }
+    }
+
+    impl RemoteTransport for FakeRunHost {
+        fn test_connection(
+            &self,
+            _deadline: Deadline,
+        ) -> std::result::Result<bool, TransportError> {
+            Ok(true)
+        }
+
+        fn run_command(
+            &self,
+            req: &CommandRequest,
+        ) -> std::result::Result<CommandResult, TransportError> {
+            self.commands.lock().unwrap().push(req.command.clone());
+            Ok(CommandResult {
+                exit_status: 0,
+                stdout: self.stdout.clone(),
+                stderr: String::new(),
+                success: true,
+                duration: std::time::Duration::from_millis(1),
+            })
+        }
+
+        fn upload_file(&self, _req: &UploadFileRequest) -> std::result::Result<(), TransportError> {
+            Err(TransportError::UnsupportedOperation("upload_file".into()))
+        }
+
+        fn upload_text(&self, _req: &UploadTextRequest) -> std::result::Result<(), TransportError> {
+            Err(TransportError::UnsupportedOperation("upload_text".into()))
+        }
+
+        fn download_file(
+            &self,
+            _req: &DownloadFileRequest,
+        ) -> std::result::Result<(), TransportError> {
+            Err(TransportError::UnsupportedOperation("download_file".into()))
+        }
+
+        fn download_dir(
+            &self,
+            _req: &DownloadDirRequest,
+        ) -> std::result::Result<(), TransportError> {
+            Err(TransportError::UnsupportedOperation("download_dir".into()))
+        }
+    }
+
+    fn temp_store() -> (tempfile::TempDir, MaestroJobStore) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("jobs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = MaestroJobStore::with_dir(dir).unwrap();
+        (tmp, store)
+    }
+
+    // ---- B3: the read-only gate fails closed ------------------------
+
+    #[test]
+    fn writable_probe_answer_is_the_only_one_that_passes() {
+        assert!(
+            check_writable("fnxSession4", "\"writable\"").is_ok(),
+            "an explicit writable must pass"
+        );
+        assert!(
+            check_writable("fnxSession4", "writable").is_ok(),
+            "the unquoted answer must pass too"
+        );
+    }
+
+    #[test]
+    fn readonly_probe_answer_is_refused() {
+        let err = check_writable("fnxSession4", "\"readonly\"").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("read-only"), "{msg}");
+    }
+
+    #[test]
+    fn unprovable_probe_answer_is_refused() {
+        for answer in ["\"unknown\"", "\"nil\"", "nil", "", "   "] {
+            assert!(
+                check_writable("fnxSession4", answer).is_err(),
+                "answer {answer:?} must not let a submit through"
+            );
+        }
+    }
+
+    // ---- B4: the run id comes from the submit, and a submit always
+    //      leaves a record behind ---------------------------------------
+
+    #[test]
+    fn submit_output_carries_the_run_id_and_the_pid() {
+        let (run_id, pid) = parse_submit_output("(\"1234\" 4321)");
+        assert_eq!(run_id.as_deref(), Some("1234"));
+        assert_eq!(pid, Some(4321));
+    }
+
+    #[test]
+    fn submit_without_a_run_id_yields_none() {
+        let (run_id, _pid) = parse_submit_output("(\"nil\" 4321)");
+        assert!(run_id.is_none(), "a nil run id must not be recorded");
+    }
+
+    #[test]
+    fn a_duplicate_run_id_still_leaves_a_record() {
+        let (_tmp, store) = temp_store();
+
+        let mut owner = MaestroJob::new("fnxSession4".into(), None, None);
+        owner.run_id = Some("run-1".into());
+        owner.status = MaestroJobStatus::Running;
+        store.save(&owner).unwrap();
+
+        let mut second = MaestroJob::new("fnxSession4".into(), None, None);
+        second.run_id = Some("run-1".into());
+        second.status = MaestroJobStatus::Running;
+        let (recorded, duplicate) = record_submitted_job(&store, second).unwrap();
+
+        let stored = store.list().unwrap();
+        assert_eq!(
+            stored.len(),
+            2,
+            "the duplicate submit must leave a record of its own"
+        );
+        assert_eq!(duplicate.map(|j| j.job_id), Some(owner.job_id.clone()));
+        assert!(
+            !MaestroJobStore::is_terminal(recorded.status),
+            "the duplicate record must stay cancellable, got {:?}",
+            recorded.status
+        );
+        assert!(
+            recorded
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("duplicate run id")),
+            "the duplicate record must say why it exists: {:?}",
+            recorded.error_message
+        );
+        assert!(store.load(&recorded.job_id).unwrap().is_some());
+    }
+
+    // ---- B5: the client-id gate --------------------------------------
+
+    #[test]
+    fn client_id_mismatch_against_the_session_is_refused() {
+        let err = check_client_ids("prod-abc", Some("prod"), &[]).unwrap_err();
+        assert!(err.to_string().contains("client id mismatch"), "{err}");
+    }
+
+    #[test]
+    fn client_id_mismatch_against_a_recorded_job_is_refused() {
+        let recorded = vec!["prod-abc".to_string()];
+        let err = check_client_ids("prod", None, &recorded).unwrap_err();
+        assert!(err.to_string().contains("client id mismatch"), "{err}");
+    }
+
+    #[test]
+    fn matching_client_ids_pass() {
+        assert!(check_client_ids("prod-abc", Some("prod-abc"), &[]).is_ok());
+        let recorded = vec!["prod-abc".to_string()];
+        assert!(check_client_ids("prod-abc", None, &recorded).is_ok());
+    }
+
+    #[test]
+    fn client_id_gate_is_not_skipped_when_the_session_has_no_id() {
+        let recorded = vec!["someone-else".to_string()];
+        assert!(check_client_ids("prod", None, &recorded).is_err());
+    }
+
+    // ---- M1: the status comes from the run host -----------------------
+
+    #[test]
+    fn remote_status_is_derived_from_the_run_host() {
+        let (_tmp, store) = temp_store();
+        let mut job = MaestroJob::new("fnxSession4".into(), None, None);
+        job.status = MaestroJobStatus::Running;
+        job.run_dir = Some("/remote/run/dir".into());
+        store.save(&job).unwrap();
+
+        let host = FakeRunHost::new("/remote/run/dir completed\n");
+        let effective = derive_statuses(&store.list().unwrap(), Some(&host));
+        assert_eq!(
+            effective.get(&job.job_id),
+            Some(&MaestroJobStatus::Completed),
+            "a remote run directory must be resolved by asking the run host"
+        );
+        let commands = host.commands();
+        assert_eq!(commands.len(), 1, "the run host must be asked once");
+        assert!(
+            commands[0].contains("/remote/run/dir"),
+            "the probe must name the run directory: {}",
+            commands[0]
+        );
+    }
+
+    #[test]
+    fn a_terminal_status_is_sticky_even_when_the_host_says_otherwise() {
+        let (_tmp, store) = temp_store();
+        let mut job = MaestroJob::new("fnxSession4".into(), None, None);
+        job.status = MaestroJobStatus::Cancelled;
+        job.run_dir = Some("/remote/run/dir".into());
+        store.save(&job).unwrap();
+
+        let host = FakeRunHost::new("/remote/run/dir completed\n");
+        let effective = derive_statuses(&store.list().unwrap(), Some(&host));
+        assert_eq!(
+            effective.get(&job.job_id),
+            Some(&MaestroJobStatus::Cancelled),
+            "a cancelled job must not come back as completed"
+        );
+        assert!(host.commands().is_empty(), "a terminal job needs no probe");
+    }
+
+    #[test]
+    fn the_run_host_probe_is_single_quoted() {
+        let cmd = run_dir_status_command(&["/remote/a dir;rm -rf x".to_string()]);
+        assert!(
+            cmd.contains("'/remote/a dir;rm -rf x'"),
+            "the path must be quoted: {cmd}"
+        );
+        let outside = cmd.replace("'/remote/a dir;rm -rf x'", "");
+        assert!(
+            !outside.contains("rm -rf"),
+            "the payload must not escape the quotes: {cmd}"
+        );
+        assert!(
+            !outside.contains("/remote/a dir"),
+            "the path must not appear unquoted: {cmd}"
+        );
+    }
+
+    #[test]
+    fn run_dir_status_output_is_parsed_per_directory() {
+        let parsed =
+            parse_run_dir_status("/a/dir completed\n/a dir with spaces running\n/b/dir unknown\n");
+        assert_eq!(parsed.get("/a/dir"), Some(&MaestroJobStatus::Completed));
+        assert_eq!(
+            parsed.get("/a dir with spaces"),
+            Some(&MaestroJobStatus::Running)
+        );
+        assert_eq!(parsed.get("/b/dir"), Some(&MaestroJobStatus::Unknown));
+    }
+
+    // ---- M2/M3: the filter and the displayed status agree -------------
+
+    #[test]
+    fn list_filter_matches_the_displayed_status() {
+        let (_tmp, store) = temp_store();
+        let mut job = MaestroJob::new("fnxSession4".into(), None, None);
+        job.status = MaestroJobStatus::Running;
+        job.run_dir = Some("/remote/run/dir".into());
+        store.save(&job).unwrap();
+
+        let host = FakeRunHost::new("/remote/run/dir completed\n");
+        let listed = job_list_in(&store, Some("completed"), Some(&host)).unwrap();
+        assert_eq!(listed["count"], 1, "{listed}");
+        assert_eq!(listed["jobs"][0]["status"], "completed", "{listed}");
+    }
+
+    #[test]
+    fn list_persists_a_terminal_status_the_first_time_it_is_seen() {
+        let (_tmp, store) = temp_store();
+        let mut job = MaestroJob::new("fnxSession4".into(), None, None);
+        job.status = MaestroJobStatus::Running;
+        job.run_dir = Some("/remote/run/dir".into());
+        store.save(&job).unwrap();
+
+        let host = FakeRunHost::new("/remote/run/dir completed\n");
+        job_list_in(&store, None, Some(&host)).unwrap();
+        let reloaded = store.load(&job.job_id).unwrap().unwrap();
+        assert_eq!(
+            reloaded.status,
+            MaestroJobStatus::Completed,
+            "the terminal status must be written back to the store"
+        );
+    }
+
+    #[test]
+    fn status_reports_the_derived_status_and_persists_it() {
+        let (_tmp, store) = temp_store();
+        let mut job = MaestroJob::new("fnxSession4".into(), None, None);
+        job.status = MaestroJobStatus::Running;
+        job.run_dir = Some("/remote/run/dir".into());
+        store.save(&job).unwrap();
+
+        let host = FakeRunHost::new("/remote/run/dir failed\n");
+        let status = job_status_in(&store, &job.job_id, Some(&host)).unwrap();
+        assert_eq!(status["status"], "failed", "{status}");
+        assert_eq!(
+            store.load(&job.job_id).unwrap().unwrap().status,
+            MaestroJobStatus::Failed
+        );
+    }
+
+    // ---- M4: cancelling a finished job is refused ----------------------
+
+    #[test]
+    fn cancel_refuses_a_job_that_already_finished() {
+        let (_tmp, store) = temp_store();
+        let mut job = MaestroJob::new("fnxSession4".into(), None, None);
+        job.status = MaestroJobStatus::Completed;
+        store.save(&job).unwrap();
+
+        let err = job_cancel_in(&store, &job.job_id, None).unwrap_err();
+        assert!(err.to_string().contains("already finished"), "{err}");
+        assert_eq!(
+            store.load(&job.job_id).unwrap().unwrap().status,
+            MaestroJobStatus::Completed
+        );
     }
 }

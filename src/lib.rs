@@ -1,16 +1,19 @@
 pub mod async_runtime;
 pub mod auth;
 pub mod capability;
+pub mod channel_state;
 pub mod client;
 pub mod command_log;
 pub mod commands;
 pub mod config;
 pub mod config_file;
 pub mod context;
+pub mod daemon;
 pub mod error;
 pub mod exit_codes;
 pub mod history;
 pub mod libref;
+pub mod maestro_jobs;
 pub mod mcp;
 pub mod models;
 pub mod ocean;
@@ -35,5 +38,6 @@ pub mod version;
 
 pub use auth::{auth, check_auth, log_rpc, Auth};
 pub use capability::{Capability, CapabilitySet};
+pub use commands::cell::{parse_grid_audit_output, GridLayer, GridTail};
 pub use profile::{resolve_profile, resolve_profile_info, ProfileResolution};
 pub use transaction::{SchematicDiff, SchematicSnapshot, TransactionManager};

@@ -6,6 +6,44 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **The `analog-artist-symbol` skill.** It draws a compact, readable functional
+  symbol for an analog block from that block's real interface, netlist and
+  topology, and converts the SVG back into native Cadence OA geometry
+  (`dbCreatePath` / `dbCreatePolygon` / `schCreateSymbolPin` / dynamic
+  `[@instanceName]` / `[@partName]` labels), so the symbol carries signal
+  direction, control role and output polarity into the parent schematic
+  instead of a generic block. The converter pins the drawing to an existing pin
+  frame (`--origin-x` / `--origin-y`) and fixes the terminal order
+  (`--pin-order`), which is what makes rewriting a library symbol in place
+  safe: the ports keep the coordinates the parent schematic is already wired
+  to. `references/verification.md` records the live Virtuoso evaluation and
+  the corrections the converter needed on a real library cell. The skill is
+  registered in `scripts/sync_skills.py` as a mirror, so the Codex tree gets
+  it too and CI runs both trees' suites.
+
+## [1.3.6] - 2026-11-11
+
+Reliability and verification release. Four strands:
+
+- **SKILL channel hang is now contained** (`#137`): after an evaluation
+  deadline expires the daemon records the in-flight call, stops delivering
+  SKILL to that pipe, declares the channel dead, and fails every later request
+  immediately with a bilingual diagnosis. The client surfaces that verdict
+  verbatim instead of a generic timeout. `window screenshot` now falls back
+  to a per-window X11 capture when the SKILL route fails, times out, or the
+  channel is hung; the accept loop also has a request-read deadline so a
+  half-open client cannot wedge it.
+- **Dual skill-tree sync** (`#136`): `.claude/skills/` is mirrored into
+  `.agents/skills/` through an explicit adaptation/manifest table, with a CI
+  drift gate that runs both trees' test suites.
+- **Persistent Maestro jobs and native cell verification** (`#122`): five
+  `vcli maestro job` subcommands and a read-only `vcli cell verify-native`
+  grid audit, rewritten against OpenAccess APIs verified on a live Virtuoso.
+- **Dependency** (`#135`): `russh` 0.64.1 → 0.65.0, picking up three SSH
+  security advisories.
+
+### Added
+
 - **Dual skill-tree sync with a CI drift gate.** The repository keeps two copies
   of every agent skill — `.claude/skills/` (canonical, Claude Code host) and
   `.agents/skills/` (Codex host) — and they had drifted apart: 89 files in the
@@ -40,6 +78,107 @@ All notable changes to this project will be documented in this file.
   set-but-invalid value (not a directory) fails the server startup with a
   configuration error naming the variable and the path, instead of silently
   falling back to working-directory discovery.
+- **`vcli maestro job submit / status / list / logs / cancel`** — persistent Maestro
+  simulation job management. Jobs are stored as JSON in
+  `~/.cache/virtuoso_bridge/maestro/jobs/<id>.json`. Submit is fail-closed
+  (an unwritable session, a client-id mismatch and a duplicate run id are
+  all errors). Status reads the run directory — locally, or on the run host
+  when the job runs there — and never contacts CIW. Persisted from
+  Arcadia-1/virtuoso-bridge-lite PR #173.
+- **`vcli cell verify-native <lib/cell/view>`** — read-only cellview grid audit
+  and decorative supply-rail tail detection. Reports per-layer on/off-grid
+  shape counts and VDD*/VSS*/VPWR*/VGND* decorative tails. Exits non-zero only
+  when `off_grid > 0`. Persisted from Arcadia-1/virtuoso-bridge-lite PR #175.
+- **`src/maestro_jobs/`** — `MaestroJob`, `MaestroJobStatus`, `MaestroJobStore`
+  (file-backed JSON) module for Rust-side job lifecycle management.
+- **`src/client/cell_ops.rs`** — SKILL builders for `tech_grid_precision_skill`
+  and `shape_grid_audit_skill` (read-only grid drift detection).
+
+### Changed (MY-138 — persistent Maestro jobs and native cell verification)
+
+The first cut of MY-138 shipped SKILL that could never have produced a
+correct result, and fail-closed contracts that were not actually closed.
+This round rewrites the SKILL against the OpenAccess APIs that exist
+(verified against a live Virtuoso), closes the gates, and adds tests that
+exercise the real production paths:
+
+- **`vcli cell verify-native` now works.** The first cut called
+  `axlOpenCellViewByMode` and `axlGetTech` — neither exists in the OA
+  function database, and the shape accessors it used (`s~>layer~>name`,
+  `b~>x1`, `s~>kind`, `car(p)~>objType`) do not exist on real shapes. The
+  audit now opens the cellview with `dbOpenCellViewByType(lib cell view
+  viewType mode)` — the `viewType` argument is what makes the call return a
+  cellview rather than a window id — reads the grid from
+  `techGetMfgGridResolution(techGetTechFile(ddGetObj(lib)))`, and takes the
+  layer from `car(s~>lpp)`, the box from `s~>bBox` and the vertices from
+  `s~>points`. It was run end-to-end against a live bridge
+  (`st02/qvp20/layout`, 497 shapes, grid 0.005) and reports per-layer
+  on/off-grid counts.
+- **The audit's output format now matches its parser.** The SKILL emitted
+  one `(layer on)` tuple per *shape* with no counts and no aggregation, while
+  the parser read `(layer onCount offCount)` per *layer* — so the off-grid
+  count was always zero and the drift verdict could never fire. The SKILL now
+  aggregates per layer and the tests pin the SKILL's output format and the
+  parser's reading of it together.
+- **`vcli maestro job submit` records every simulation it starts.** The
+  first cut checked for a duplicate run id *after* `maeRunSimulation` had
+  already forked the Spectre child and then returned an error without writing
+  a record — an orphan simulation invisible to `job status`, `job list` and
+  `job cancel`. A record now always exists once the submit has been issued;
+  when the run id belongs to another job, the record says so instead of
+  being dropped. The run id is read from the submit itself
+  (`maeRunSimulation(?returnRunId t)`): `maeGetSetup` has no `?runId`
+  keyword, so the first cut's pre-submit probe could never have worked.
+- **The read-only gate fails closed.** The first cut judged the probe with
+  `ok()`, which only reports the transport layer — a probe that returned nil
+  or raised still counted as success. The probe now reports one of three
+  outcomes, and the session's existence is established before "not
+  read-only" is read as "writable" (`axlIsSessionReadOnly` returns nil for a
+  session that does not exist). Anything short of an explicit "writable"
+  refuses the submit.
+- **The profile gate compares the right identifier.** It compared the raw
+  `VB_PROFILE` against the session's client id, which both mis-fires (when
+  `VB_CLIENT_ID` is set) and is skipped entirely (when `VB_PROFILE` is not).
+  It now compares `resolve_client_id()` — the same resolution the rest of
+  the CLI uses — against the client ids recorded for the session.
+- **Job status works on a remote run host.** The status was derived by
+  stat-ing the run directory on the local filesystem, which in this repo's
+  primary deployment is on the compute host — so every remote job reported
+  `unknown`. The run host is now asked directly, over the same transport
+  `job logs` already uses. CIW is still never contacted, and a terminal
+  status is still sticky.
+- **`--status` filters on the status that is shown.** The filter used the
+  stored status while the list showed the derived one, and `completed` /
+  `failed` were never written back, so `--status completed` always came back
+  empty. Terminal states are now persisted when first observed.
+- **`job cancel` refuses to cancel a finished job** and reports that
+  `maeCloseSession` is session-wide — every other job in the session dies
+  with it and unsaved session state is lost.
+- **Terminal statuses are sticky.** A cancelled job never comes back as
+  completed, however healthy the run directory later looks.
+- **`vcli cell verify-native` exits non-zero on drift.** The dispatch in
+  `src/main.rs` converts the command's `Ok(json!({"status":"drift"}))`
+  into `Err(VirtuosoError::Execution(...))` so CI scripts and `set -e`
+  pipelines see the failure. `verify_native` itself still returns the
+  JSON breakdown so callers can read layer-by-layer off-grid counts.
+- **`parse_grid_audit_output` is `pub` (re-exported via
+  `virtuoso_cli::parse_grid_audit_output`).** Integration tests in
+  `tests/cell_verify.rs` exercise the real parser; the previous test-only
+  clone ("Mirrors the logic in commands/cell.rs") is gone.
+- **`MaestroJobStore::save` is atomic.** It writes `<id>.json.tmp` and
+  renames it onto `<id>.json` without removing the destination first — the
+  remove step opened a window in which the job record did not exist at all,
+  and that record is the only proof the job was submitted. `load` rejects
+  non-UUID job_id shapes (defence against `--job-id ../../x`);
+  `validate_job_id` is the gate.
+- **`vcli maestro job logs` single-quotes the remote path** so a path
+  with spaces / `;` / `$()` cannot inject a second command. The integer
+  `n` is `usize` from clap and is embedded unquoted.
+- **`vcli maestro job list` no longer accepts silent `--lib/--cell/--view`
+  no-op flags.** Round 3 should parse `run_dir/maestro.sdb` (or equivalent)
+  to get reliable per-row library / cell / view metadata; the round-1
+  substring stub was removed in favour of honest error semantics.
+
 - **`install.sh`** — shared/multi-user installer with `--system` (`/opt/virtuoso-cli`),
   `--user` (`~/.local`), `--prefix DIR` and `--no-build`. Installs `vcli`/`vtui`/
   `virtuoso-daemon` into `$PREFIX/bin` and `ramic_bridge.il` into
@@ -70,6 +209,41 @@ All notable changes to this project will be documented in this file.
   `--timeout 0` runs the loop until it is stopped.
 
 ### Fixed
+
+- **The crates.io package no longer ships repository-only agent tooling.**
+  The dual skill-tree work added `.agents/skills/` (the Codex mirror of
+  `.claude/skills/`) and the `.ua/` analysis archives, but `Cargo.toml`'s
+  `exclude` list only named `.claude/`. The 1.3.6 package would have been
+  50.5 MiB unpacked / 10.18 MiB compressed — eight times the 1.3.5 release
+  and just under crates.io's size cap — for files the binary never reads
+  (only `resources/` is embedded at compile time). The exclude list now names
+  the repository/agent directories explicitly; `cargo publish --dry-run`
+  reports 1.34 MiB compressed with `resources/`, `src/` and `tests/` intact.
+
+- **A timed-out SKILL evaluation no longer wedges the session with no
+  diagnosis** (`#137`). The daemon now writes an in-flight marker from the
+  IPC callback (`RBMarkEvalStart`), records the stuck call to
+  `/tmp/.ramic_hung_<port>.json` and into the stats file, and stops delivering
+  any further SKILL to that pipe. Once the channel is declared dead, every
+  later request gets an immediate NAK carrying a bilingual
+  `skill_channel_hung` message that names the stuck expression, its start
+  time and the deadline; the client surfaces it verbatim instead of rewriting
+  it into a generic "execution failed". Measured against a standalone daemon:
+  the second request drops from 5019 ms (and a second write into the dead
+  pipe) to 17 ms (and no write at all).
+- **`vcli window screenshot` falls back to X11 on SKILL failure, timeout or a
+  hung channel** (`#137`). It previously short-circuited on a timeout and
+  never tried the alternate route. The fallback picks `--window-id` when
+  supplied, otherwise scans the X11 window list, and reports both failure
+  reasons when neither route works. A missing capability or auth error is
+  deliberately not papered over. Verified live: with the SKILL route made
+  unreachable, the X11 route produced a 646×784 PNG in 0.48 s.
+- **A half-open TCP client can no longer hold the daemon's accept loop**
+  (`#137`). A connection that never sent its request blocked `read_to_end`
+  indefinitely, so no later client was served — including the fast "channel
+  is dead" answer owed on a hung channel. The request read now has a 2-second
+  backstop; in the measured case the next request went from a 4261 ms
+  client-side timeout to the daemon's verdict in 85 ms.
 
 - **RPC/MCP `window.screenshot` works under the default (Window) capability
   again.** The RPC dispatcher routes the capture through the *unchecked* SKILL

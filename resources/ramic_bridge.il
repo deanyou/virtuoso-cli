@@ -1,4 +1,4 @@
-; RB_VERSION: 1.3.5
+; RB_VERSION: 1.3.6
 ; Stamp must match the vcli binary's `Cargo.toml` version. `vcli session show`
 ; compares this with the daemon's `RBDVersion` global (parsed from the
 ; `VERSION:x.x.x` line the daemon prints to stderr on startup). If you see a
@@ -31,20 +31,24 @@ procedure(RBResolveDaemonPath()
         ;     directly the token stays literal, so isFile() is nil and it is skipped
         ;     — no split-literal trick needed since it is never a real file.
         deployPath = "__DAEMON_PATH__"
-        when(result == "" && isFile(deployPath) result = deployPath)
-        ; (2) Explicit env override (now actually honored — _RBAutoStart no longer
-        ;     clobbers it).
-        envPath = getShellEnvVar("RB_DAEMON_PATH")
-        when(result == "" && envPath && isFile(envPath) result = envPath)
-        ; (3)+(4) Shared installs first (multi-user), then per-user (compat).
-        candidates = list(
-            "/opt/virtuoso-cli/bin/virtuoso-daemon"
-            "/usr/local/bin/virtuoso-daemon"
-            strcat(home "/.local/bin/virtuoso-daemon")
-            strcat(home "/.cargo/bin/virtuoso-daemon")
+        ; A generated bridge must not silently launch a different binary.
+        if(deployPath != strcat("__DAEMON" "_PATH__") then
+            when(isFile(deployPath) result = deployPath)
+        else
+            ; (2) Explicit env override (now actually honored — _RBAutoStart no longer
+            ;     clobbers it).
+            envPath = getShellEnvVar("RB_DAEMON_PATH")
+            when(result == "" && envPath && isFile(envPath) result = envPath)
+            ; (3)+(4) Shared installs first (multi-user), then per-user (compat).
+            candidates = list(
+                "/opt/virtuoso-cli/bin/virtuoso-daemon"
+                "/usr/local/bin/virtuoso-daemon"
+                strcat(home "/.local/bin/virtuoso-daemon")
+                strcat(home "/.cargo/bin/virtuoso-daemon")
+            )
+            foreach(cand candidates
+                when(result == "" && isFile(cand) result = cand))
         )
-        foreach(cand candidates
-            when(result == "" && isFile(cand) result = cand))
         result
     )
 )
@@ -107,13 +111,36 @@ procedure(RBSendCallback(msg)
   )
 )
 
+procedure(RBMarkEvalStart()
+  ; P0-1: record that an evaluation was ENTERED.
+  ; The daemon gives every evaluation a deadline. When it expires the daemon
+  ; declares the channel dead and stops delivering new evaluations, because
+  ; this handler runs evalstring() synchronously inside the IPC callback and
+  ; nothing outside the SKILL interpreter can interrupt it.
+  ; This marker is how the daemon tells "the evaluation never started" from
+  ; "the evaluation started and never returned". The daemon deletes it before
+  ; it delivers the next request, so a marker found at deadline time always
+  ; belongs to the request that timed out.
+  let((startedFile port)
+    startedFile = sprintf(nil "/tmp/.ramic_cb_%d.started" RBPort + 1)
+    port = outfile(startedFile "w")
+    when(port fprintf(port "%s" getCurrentTime()) close(port))
+  )
+)
+
 procedure(RBIpcDataHandler(ipcId data)
   ; IPC data handler: eval SKILL expression, send STX (success) or NAK (error) via callback file.
   ; evalstring() bypasses CIW's interactive loop — printf output is line-buffered
   ; and won't appear until a "\n" is received or hiFlush() is called explicitly.
   ; We call hiFlush() after every evalstring to force CIW UI refresh.
+  ;
+  ; A hung evaluation (one that never returns) blocks this handler, and with
+  ; it the whole SKILL interpreter — the CIW stops answering too. It cannot be
+  ; cancelled from the outside: the daemon's answer to a timeout is to stop
+  ; writing to this pipe and to report that the session must be restarted.
   let((result resultStr)
     when(RBEcho printf("[RAMIC Bridge (%L)] receive:%L\n" ipcId data))
+    RBMarkEvalStart()
     if(errset(result=evalstring(strcat("(progn " data ")"))) then
         resultStr = sprintf(nil "%c%L%c" intToChar(2) result intToChar(30))
         when(RBEcho printf("[RAMIC Bridge (%L)] return:%L\n" ipcId result))

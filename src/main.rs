@@ -3,6 +3,8 @@ use tracing_subscriber::EnvFilter;
 mod async_runtime;
 mod auth;
 mod capability;
+#[allow(dead_code)]
+mod channel_state;
 mod client;
 mod command_log;
 mod commands;
@@ -13,6 +15,7 @@ mod error;
 mod exit_codes;
 mod history;
 mod libref;
+mod maestro_jobs;
 mod mcp;
 mod models;
 mod ocean;
@@ -374,7 +377,6 @@ enum McpCmd {
 
 impl McpCmd {
     fn dispatch(&self) -> error::Result<serde_json::Value> {
-        // Initialize auth before serving (reads VCLI_API_KEY from env)
         Auth::init();
         match self {
             McpCmd::Serve => crate::mcp::server::run().map(|_| serde_json::json!({})),
@@ -773,6 +775,26 @@ enum CellCmd {
 
     /// Get info about the currently open cellview
     Info,
+
+    /// Verify native grid fidelity and detect decorative supply tails.
+    ///
+    /// Read-only audit: opens the cellview, reads tech~>userGridPrecision,
+    /// checks every shape's bBox for grid drift, and detects decorative
+    /// supply rail tails (path/wire on annotate layer touching VDD*/VSS*).
+    ///
+    /// Returns structured JSON. Exits non-zero only when off_grid > 0
+    /// (real coordinate drift that breaks readback).
+    VerifyNative {
+        /// Library name
+        #[arg(long)]
+        lib: String,
+        /// Cell name
+        #[arg(long)]
+        cell: String,
+        /// View name
+        #[arg(long, default_value = "layout")]
+        view: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1129,6 +1151,8 @@ enum MaestroCmd {
         /// that does not exist yet.
         #[arg(long, default_value = "r")]
         mode: String,
+        #[arg(long, default_value_t = commands::maestro::DEFAULT_OPEN_TIMEOUT_SECS, help = "Evaluation deadline for this open only, in seconds", value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: u64,
     },
 
     /// Switch an open Maestro session between read-only and editable
@@ -1356,6 +1380,65 @@ enum MaestroCmd {
         /// Local destination directory for downloaded netlist files
         #[arg(long)]
         output: String,
+    },
+
+    /// Persistent Maestro job management.
+    Job {
+        #[command(subcommand)]
+        cmd: MaestroJobCmd,
+    },
+}
+
+/// Subcommands for `maestro job`.
+#[derive(Subcommand)]
+enum MaestroJobCmd {
+    /// Submit a Maestro simulation job (non-blocking).
+    Submit {
+        /// Maestro session name (e.g. fnxSession4)
+        #[arg(long)]
+        session: String,
+        /// Test name within the session
+        #[arg(long)]
+        test: Option<String>,
+        /// Human-readable job name
+        #[arg(long)]
+        name: Option<String>,
+    },
+
+    /// Get current status of a Maestro job.
+    Status {
+        /// Job id (UUID)
+        #[arg(long)]
+        job_id: String,
+    },
+
+    /// List Maestro jobs, newest first.
+    ///
+    /// Filtering by `lib`/`cell`/`view` is intentionally not exposed yet —
+    /// round-3 work would parse `run_dir` maestro.sdb to enrich each row,
+    /// and the cost is not worth it for the rare case where the status
+    /// filter alone is not enough.
+    List {
+        /// Filter by status: pending | running | completed | failed | unknown | cancelled
+        #[arg(long)]
+        status: Option<String>,
+    },
+
+    /// Tail the simulation log for a Maestro job.
+    Logs {
+        /// Job id (UUID)
+        #[arg(long)]
+        job_id: String,
+        /// Number of trailing lines (default: 100)
+        #[arg(long)]
+        tail: Option<usize>,
+    },
+
+    /// Cancel a Maestro simulation job.
+    Cancel {
+        /// Job id (UUID)
+        #[arg(long)]
+        job_id: String,
     },
 }
 
@@ -1915,9 +1998,6 @@ fn dispatch_profile(
     use virtuoso_cli::profile::{BindScope, ProfileResolution};
     match cmd {
         ProfileCmd::Show => {
-            // `--profile`/`-p` must win over the ambient VB_PROFILE. Config
-            // management skips full connection-target resolution, so the CLI
-            // profile is threaded here explicitly.
             let info: ProfileResolution =
                 virtuoso_cli::profile::resolve_profile_info(cli_profile.as_deref());
             Ok(serde_json::json!({
@@ -2185,7 +2265,6 @@ fn dispatch_target(cmd: TargetCmd, format: OutputFormat) -> error::Result<serde_
                 )));
             }
 
-            // If we removed the active target, clear active_target
             if manager.active_target_name() == name {
                 manager.clear_active();
             }
@@ -2274,6 +2353,21 @@ fn dispatch_cell(
         CellCmd::Save => commands::cell::save(ctx),
         CellCmd::Close { discard } => commands::cell::close(ctx, !discard),
         CellCmd::Info => commands::cell::info(ctx),
+        CellCmd::VerifyNative { lib, cell, view } => {
+            let v = commands::cell::verify_native(ctx, &lib, &cell, &view)?;
+            if v.get("status").and_then(|s| s.as_str()) == Some("drift") {
+                let off = v.get("off_grid").and_then(|n| n.as_u64()).unwrap_or(0);
+                let layers = v
+                    .get("details")
+                    .and_then(|d| d.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                return Err(error::VirtuosoError::Execution(format!(
+                    "verify-native: {off} shapes off-grid across {layers} layer(s); see JSON output for layer breakdown"
+                )));
+            }
+            Ok(v)
+        }
     }
 }
 
@@ -2340,10 +2434,6 @@ fn dispatch_sim(
         SimCmd::JobList => commands::sim::job_list(),
         SimCmd::JobCancel { id } => commands::sim::job_cancel(&id),
         SimCmd::RunParallel { inputs } => {
-            // Parse "label:path" pairs. Label may contain colons if path is absolute.
-            // Strategy: for each input, split on first ':' — the part before is label,
-            // the part after (if any) is path. If no ':' found, use the whole string as
-            // both label and path (error if path doesn't exist).
             let parsed: Vec<(String, String)> = inputs
                 .iter()
                 .filter_map(|s| {
@@ -2359,7 +2449,6 @@ fn dispatch_sim(
                         }
                         Some((label, path))
                     } else {
-                        // No colon — treat whole string as path, derive label from filename
                         let p = std::path::Path::new(s);
                         let label = p
                             .file_stem()
@@ -2465,7 +2554,14 @@ fn dispatch_maestro(cmd: MaestroCmd) -> error::Result<serde_json::Value> {
             cell,
             view,
             mode,
-        } => commands::maestro::open(&lib, &cell, &view, &mode),
+            timeout,
+        } => {
+            if timeout == commands::maestro::DEFAULT_OPEN_TIMEOUT_SECS {
+                commands::maestro::open(&lib, &cell, &view, &mode)
+            } else {
+                commands::maestro::open_with_timeout(&lib, &cell, &view, &mode, timeout)
+            }
+        }
         MaestroCmd::SetMode { session, mode } => commands::maestro::set_mode(&session, &mode),
         MaestroCmd::Close { session } => commands::maestro::close(&session),
         MaestroCmd::ListSessions => commands::maestro::list_sessions(),
@@ -2544,6 +2640,17 @@ fn dispatch_maestro(cmd: MaestroCmd) -> error::Result<serde_json::Value> {
             corner,
             output,
         } => commands::maestro::create_corner_netlist(&session, &test, &corner, &output),
+        MaestroCmd::Job { cmd } => match cmd {
+            MaestroJobCmd::Submit {
+                session,
+                test,
+                name,
+            } => commands::maestro::job_submit(&session, test.as_deref(), name.as_deref()),
+            MaestroJobCmd::Status { job_id } => commands::maestro::job_status(&job_id),
+            MaestroJobCmd::List { status } => commands::maestro::job_list(status.as_deref()),
+            MaestroJobCmd::Logs { job_id, tail } => commands::maestro::job_logs(&job_id, tail),
+            MaestroJobCmd::Cancel { job_id } => commands::maestro::job_cancel(&job_id),
+        },
     }
 }
 
@@ -2788,10 +2895,7 @@ fn dispatch_rpc(
         RpcCmd::Call { method, params } => {
             let params: serde_json::Value =
                 serde_json::from_str(&params).map_err(crate::error::VirtuosoError::Json)?;
-            // Build the session‑bound client from the SAME resolved context so
-            // target identity (client_id, session‑binding) is preserved.
             let client = crate::client::bridge::VirtuosoClient::from_context(ctx)?;
-            // Read API key from environment if set (VCLI_API_KEY)
             let api_key = std::env::var("VCLI_API_KEY").ok().filter(|k| !k.is_empty());
             let request = crate::rpc::dispatcher::RpcRequest {
                 method,
@@ -2810,37 +2914,13 @@ fn dispatch_rpc(
 fn main() {
     let cli = Cli::parse();
 
-    // Target/profile selection: resolve the precedence once here so the rest
-    // of the process sees a single, consistent selection. `--target` and
-    // `--profile` are mutually exclusive (see target::resolve).
-    //
-    // P0-A: the effective Config is resolved exactly once and handed to
-    // migrated command families (tunnel) via CommandContext. Not-yet-migrated
-    // families still call Config::from_env(), so they are driven through the
-    // VB_TARGET/VB_PROFILE bridge — set from the SAME single selection to keep
-    // every path consistent until their migration lands.
-    //
-    // Target/profile/init management commands skip connection-target
-    // resolution — they manipulate targets/profiles rather than connect
-    // through them. `Config` (i.e. `config check`) is intentionally NOT
-    // excluded: it must report the config that the selected target/profile
-    // would produce, so `--target prod config check` diagnoses the prod
-    // target's settings.
     use crate::target::resolve::{resolve_from_selection, resolve_selection, Selection};
     let needs_config = !matches!(
         &cli.command,
         Commands::Target(_) | Commands::Profile(_) | Commands::Init { .. }
     );
-    // Pre-check error captured during selection/resolve so Config commands
-    // can surface it in the structured report (valid=false + ILLEGAL_CONFIG
-    // diagnostic) without aborting. Non-Config commands already exited above.
     let mut pre_check: Option<error::VirtuosoError> = None;
     let ctx: Option<crate::context::CommandContext> = if needs_config {
-        // Resolve the selection FIRST so the env-var bridge can be set.
-        // For Config commands, a selection failure must NOT exit — otherwise
-        // a broken active_target or corrupt targets.yaml would block
-        // diagnostics. We capture the error and let build_report() surface
-        // it as JSON.
         let selection = match resolve_selection(cli.target.as_deref(), cli.profile.as_deref()) {
             Ok(s) => Some(s),
             Err(e) => {
@@ -2857,7 +2937,6 @@ fn main() {
         if let Some(selection) = selection {
             match &selection {
                 Selection::CliTarget(name) => {
-                    // Existence validated below by resolve_from_selection.
                     std::env::set_var("VB_TARGET", name);
                 }
                 Selection::ActiveTarget(name) => {
@@ -2873,11 +2952,6 @@ fn main() {
                 }
             }
 
-            // P0-A: single immutable Config for this invocation. Migrated
-            // commands receive it via CommandContext and must not re-read env.
-            //
-            // Config commands defer resolve errors to build_report so the
-            // structured JSON payload is always emitted — never a stderr exit.
             let resolved = match resolve_from_selection(selection) {
                 Ok(r) => Some(r),
                 Err(e) => {
@@ -2927,9 +3001,6 @@ fn main() {
         "info"
     };
 
-    // Diagnostics go to **stderr**, never stdout: every command has a
-    // `--format json` mode whose stdout is meant to be piped (`| jq`), and a
-    // single tracing line on stdout would make that output unparseable.
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_level)),
@@ -2938,7 +3009,6 @@ fn main() {
         .with_writer(std::io::stderr)
         .init();
 
-    // Initialize auth (reads VCLI_API_KEY from env)
     Auth::init();
 
     let format = match &cli.format {
@@ -2947,17 +3017,21 @@ fn main() {
         None => OutputFormat::resolve(None),
     };
 
-    // Propagate --session so VirtuosoClient::from_env() picks it up.
-    //
-    // Maestro subcommands define their own --session for Maestro session names
-    // (e.g. "fnxSession0"), which are NOT bridge session IDs. Propagating a
-    // Maestro session name to VB_SESSION causes VirtuosoClient::from_env() to
-    // look for a non-existent bridge session file and fall back to VB_PORT=0,
-    // producing ECONNREFUSED. Skip propagation for Maestro commands entirely.
     let session_from_env = std::env::var("VB_SESSION").ok();
-    if session_from_env.is_none() && !matches!(&cli.command, Commands::Maestro(_)) {
+    let mut session_arg_error: Option<error::VirtuosoError> = None;
+    if session_from_env.is_none() {
         if let Some(ref s) = cli.session {
-            std::env::set_var("VB_SESSION", s);
+            if matches!(&cli.command, Commands::Maestro(_)) {
+                match commands::maestro::resolve_maestro_session_env(s) {
+                    Ok(Some(id)) => std::env::set_var("VB_SESSION", id),
+                    Ok(None) => {}
+                    Err(msg) => {
+                        session_arg_error = Some(error::VirtuosoError::Config(msg));
+                    }
+                }
+            } else {
+                std::env::set_var("VB_SESSION", s);
+            }
         }
     }
 
@@ -2966,14 +3040,17 @@ fn main() {
     let cli_args: Vec<String> = std::env::args().collect();
     let cli_session = cli.session.clone();
 
+    if let Some(e) = session_arg_error {
+        let exit_code = e.exit_code();
+        history::append_cmd(&cli_args, cli_session.as_deref(), exit_code);
+        e.to_cli_error().print(format);
+        std::process::exit(exit_code);
+    }
+
     let result = match cli.command {
         Commands::Init { if_not_exists } => commands::init::run(if_not_exists),
         Commands::Config(cmd) => dispatch_config(cmd, format, pre_check),
         Commands::Target(cmd) => dispatch_target(cmd, format),
-        // Compiled only with `native-ssh`; other builds have no such subcommand
-        // at all, so there is nothing to dispatch. `run_with` blocks forever
-        // (it is the daemon process); returning here is fine because nothing
-        // useful follows in the daemon's lifetime.
         #[cfg(feature = "native-ssh")]
         Commands::TransportDaemon {
             ipc_endpoint,
@@ -2987,8 +3064,6 @@ fn main() {
             format,
         ),
         Commands::Profile(cmd) => {
-            // Config management skips full target resolution, but the
-            // `--target`/`--profile` exclusivity contract still holds.
             if cli.target.is_some() {
                 Err(error::VirtuosoError::Config(
                     "--target and --profile are mutually exclusive".into(),
@@ -3026,7 +3101,6 @@ fn main() {
                 let hb = virtuoso_cli::session::SessionHeartbeat::new(interval);
                 hb.start();
                 tracing::info!("heartbeat daemon started (interval={}s)", interval);
-                // Keep the main thread alive — the heartbeat runs in background
                 loop {
                     std::thread::park();
                 }
@@ -3065,9 +3139,6 @@ fn main() {
     };
 
     let exit_code = match &result {
-        // An `Ok` value may still carry a failure in its payload (e.g.
-        // `status: "failed"` from an unverified X11 dismissal). The mapping
-        // lives in `exit_codes::exit_code_for_value` so it stays testable.
         Ok(value) => exit_codes::exit_code_for_value(value),
         Err(e) => e.exit_code(),
     };
