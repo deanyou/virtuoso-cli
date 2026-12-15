@@ -1,4 +1,4 @@
-; RB_VERSION: 1.3.6
+; RB_VERSION: 1.3.8
 ; Stamp must match the vcli binary's `Cargo.toml` version. `vcli session show`
 ; compares this with the daemon's `RBDVersion` global (parsed from the
 ; `VERSION:x.x.x` line the daemon prints to stderr on startup). If you see a
@@ -31,20 +31,24 @@ procedure(RBResolveDaemonPath()
         ;     directly the token stays literal, so isFile() is nil and it is skipped
         ;     — no split-literal trick needed since it is never a real file.
         deployPath = "__DAEMON_PATH__"
-        when(result == "" && isFile(deployPath) result = deployPath)
-        ; (2) Explicit env override (now actually honored — _RBAutoStart no longer
-        ;     clobbers it).
-        envPath = getShellEnvVar("RB_DAEMON_PATH")
-        when(result == "" && envPath && isFile(envPath) result = envPath)
-        ; (3)+(4) Shared installs first (multi-user), then per-user (compat).
-        candidates = list(
-            "/opt/virtuoso-cli/bin/virtuoso-daemon"
-            "/usr/local/bin/virtuoso-daemon"
-            strcat(home "/.local/bin/virtuoso-daemon")
-            strcat(home "/.cargo/bin/virtuoso-daemon")
+        ; A generated bridge must not silently launch a different binary.
+        if(deployPath != strcat("__DAEMON" "_PATH__") then
+            when(isFile(deployPath) result = deployPath)
+        else
+            ; (2) Explicit env override (now actually honored — _RBAutoStart no longer
+            ;     clobbers it).
+            envPath = getShellEnvVar("RB_DAEMON_PATH")
+            when(result == "" && envPath && isFile(envPath) result = envPath)
+            ; (3)+(4) Shared installs first (multi-user), then per-user (compat).
+            candidates = list(
+                "/opt/virtuoso-cli/bin/virtuoso-daemon"
+                "/usr/local/bin/virtuoso-daemon"
+                strcat(home "/.local/bin/virtuoso-daemon")
+                strcat(home "/.cargo/bin/virtuoso-daemon")
+            )
+            foreach(cand candidates
+                when(result == "" && isFile(cand) result = cand))
         )
-        foreach(cand candidates
-            when(result == "" && isFile(cand) result = cand))
         result
     )
 )

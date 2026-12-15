@@ -1,5 +1,6 @@
 /target/
 /target-lld2/
+/dist/
 Cargo.lock
 .env
 *.swp

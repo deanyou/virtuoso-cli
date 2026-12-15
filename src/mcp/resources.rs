@@ -22,7 +22,6 @@ pub const SKILL_FILE_NAME: &str = "SKILL.md";
 pub const SKILL_MIME_TYPE: &str = "text/markdown";
 /// Env override for the skills root.
 pub const SKILLS_DIR_ENV: &str = "VB_SKILLS_DIR";
-/// Repository-relative location of the skills root.
 pub const SKILLS_RELATIVE_DIR: &str = ".claude/skills";
 
 /// One repository skill published as an MCP resource.

@@ -19,7 +19,6 @@
 use std::path::PathBuf;
 use std::{env, fs};
 
-/// Profile binding filename inside a virtualenv.
 const PROFILE_BINDING_FILENAME: &str = ".vcli-profile";
 
 /// Filename of the user-level profile binding inside `~/.vcli`.

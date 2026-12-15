@@ -169,3 +169,23 @@ mod tests {
         assert_eq!(s.timeout_secs, 2);
     }
 }
+
+pub(crate) const STATUS_REQUEST: &[u8] = br#"{"vcli_daemon_status":1}"#;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct DaemonStatus {
+    pub protocol: u8,
+    pub version: String,
+    pub user: Option<String>,
+    pub hung: bool,
+}
+
+impl DaemonStatus {
+    pub fn channel_status(&self) -> &'static str {
+        if self.hung {
+            "hung"
+        } else {
+            "ready"
+        }
+    }
+}
