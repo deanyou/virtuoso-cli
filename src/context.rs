@@ -24,7 +24,6 @@ pub struct CommandContext {
 }
 
 impl CommandContext {
-    /// Build a context from a resolved target (name + config).
     pub fn from_resolved(resolved: &crate::target::resolve::ResolvedTarget) -> Result<Self> {
         Self::new(resolved.config.clone(), resolved.name.clone())
     }
