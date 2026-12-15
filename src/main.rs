@@ -3111,8 +3111,6 @@ fn main() {
         Commands::Window(cmd) => dispatch_window(cmd, ctx.as_ref().unwrap()),
         Commands::Diag(cmd) => dispatch_diag(cmd, ctx.as_ref().unwrap()),
         Commands::Schema { all, noun, verb } => {
-            // The schema is generated from the clap tree the parser uses, so
-            // `--all` always covers every command the binary exposes.
             let cli_cmd = Cli::command();
             let schema = if all || noun.is_none() {
                 commands::schema::show(&cli_cmd, None, None)

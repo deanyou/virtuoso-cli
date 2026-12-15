@@ -683,7 +683,6 @@ pub fn get_result_outputs(test_name: &str) -> Result<Value> {
     parse_skill_json(&r.output)
 }
 
-/// Get the value of a specific output for a specific test and corner.
 pub fn get_output_value(name: &str, test_name: &str, corner: Option<&str>) -> Result<Value> {
     let client = VirtuosoClient::from_env()?;
     let skill = client.maestro.get_output_value(name, test_name, corner);
@@ -2211,7 +2210,6 @@ fn read_run_dir(client: &VirtuosoClient, session: &str) -> Option<String> {
     Some(out.to_string())
 }
 
-/// The client id the session carries, if it has one.
 fn read_session_client_id(client: &VirtuosoClient, session: &str) -> Option<String> {
     let skill = client.maestro.session_client_id_skill(session);
     let r = client.execute_skill_unchecked(&skill, None).ok()?;
@@ -2265,7 +2263,6 @@ fn run_dir_status_command(run_dirs: &[String]) -> String {
     )
 }
 
-/// Parse the output of [`run_dir_status_command`].
 fn parse_run_dir_status(output: &str) -> HashMap<String, MaestroJobStatus> {
     let mut out = HashMap::new();
     for line in output.lines() {
@@ -2863,16 +2860,13 @@ mod tests {
         )
         .unwrap();
 
-        // One ordinary real file inside the enumeration root.
         std::fs::write(root.path().join("real.txt"), b"REAL").unwrap();
 
-        // Symlink → outside file.
         std::os::unix::fs::symlink(
             outside.path().join("outside_file.txt"),
             root.path().join("link_file"),
         )
         .unwrap();
-        // Symlink → outside directory tree.
         std::os::unix::fs::symlink(
             outside.path().join("outside_dir"),
             root.path().join("link_dir"),
@@ -3773,7 +3767,6 @@ mod tests {
             .and_then(|n| n.to_str())
             .expect("staging leaf must be valid UTF-8");
 
-        // Exact hidden prefix.
         assert!(
             leaf.starts_with(CORNER_NETLIST_STAGING_PREFIX),
             "staging leaf '{leaf}' must start with the hidden prefix '{CORNER_NETLIST_STAGING_PREFIX}'"

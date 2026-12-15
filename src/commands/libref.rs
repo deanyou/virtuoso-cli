@@ -498,7 +498,6 @@ pub fn find(
     Ok(out)
 }
 
-/// Copy the fields of `extra` into `target`.
 fn merge(target: &mut Value, extra: Value) {
     let (Some(t), Some(e)) = (target.as_object_mut(), extra.as_object()) else {
         return;

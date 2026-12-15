@@ -2330,19 +2330,11 @@ mod profile_dispatch_tests {
     }
 }
 
-/// Regression tests for `vcli schema` (finding: `schema --all` covered only
-/// 5 of the CLI's commands while the help text promised the full tree).
-///
-/// The schema is generated from the clap command tree, so the contract is
-/// now mechanical: the set of commands in `schema --all` must equal the set
-/// of commands the binary actually exposes.
 #[cfg(test)]
 mod schema_tests {
     use clap::CommandFactory;
     use std::collections::BTreeSet;
 
-    /// Visible top-level command names, straight from the clap definition.
-    ///
     /// The tree is built first because clap injects its own `help` subcommand
     /// during `build()` — the schema is generated from the built tree, so the
     /// reference has to be built the same way.
@@ -2370,8 +2362,6 @@ mod schema_tests {
         let clap_cmds = clap_commands();
         let schema_cmds = schema_command_names();
 
-        // The headline regression: the schema must not be a curated subset.
-        // Every command the CLI exposes has to be introspectable.
         let missing: Vec<_> = clap_cmds.difference(&schema_cmds).collect();
         assert!(
             missing.is_empty(),
@@ -2380,7 +2370,6 @@ mod schema_tests {
              schema commands: {schema_cmds:?}"
         );
 
-        // ...and it must not invent commands the CLI does not have.
         let extra: Vec<_> = schema_cmds.difference(&clap_cmds).collect();
         assert!(
             extra.is_empty(),
@@ -2390,17 +2379,12 @@ mod schema_tests {
 
     #[test]
     fn schema_all_covers_the_whole_command_surface_not_a_curated_subset() {
-        // A guard against regressing to a hand-maintained subset: the number
-        // of introspectable commands must track the CLI, which currently
-        // exposes 22 real commands (plus clap's own `help` subcommand).
         let count = schema_command_names().len();
         assert!(
             count >= 22,
             "schema --all only covers {count} commands — expected the full CLI surface"
         );
 
-        // Spot-check the commands that were missing from the old curated
-        // subset, so a future regression cannot quietly drop them again.
         let covered = schema_command_names();
         for expected in [
             "init",
@@ -2477,10 +2461,6 @@ mod schema_tests {
         assert_eq!(schema["version"], env!("CARGO_PKG_VERSION"));
     }
 
-    /// Visit every argument the schema publishes, wherever it sits.
-    ///
-    /// The tree nests commands under `subcommands`; each command carries
-    /// `flags` (named options) and `args` (positionals).
     fn for_each_arg(
         node: &serde_json::Value,
         path: &str,
@@ -2500,11 +2480,6 @@ mod schema_tests {
         }
     }
 
-    /// Every published default must carry the JSON type its own `type` promises.
-    ///
-    /// A stringified boolean is not a cosmetic difference: an agent that copies
-    /// the default onto the command line writes `--dry-run=false`, and clap
-    /// rejects that outright ("unexpected value 'false' for '--dry-run'").
     #[test]
     fn schema_defaults_carry_the_json_type_they_promise() {
         let schema = crate::commands::schema::show(&crate::Cli::command(), None, None);
@@ -2560,7 +2535,6 @@ mod schema_tests {
 mod skill_exec_schema_tests {
     use clap::CommandFactory;
 
-    /// Input surface `vcli schema skill exec` must publish.
     #[derive(Debug, PartialEq)]
     struct SkillExecInput {
         code_required: bool,

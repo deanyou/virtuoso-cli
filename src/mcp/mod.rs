@@ -15,10 +15,6 @@ pub mod server;
 pub mod tools;
 
 /// Version reported to MCP clients in `serverInfo`.
-///
-/// Derived from the crate version so it can never drift from what
-/// `vcli --version` prints (it used to be a hardcoded "0.3.18" while the CLI
-/// was at 1.3.5).
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// MCP server configuration.
@@ -352,9 +348,6 @@ mod tests {
         assert!(value["resources"].as_array().unwrap().is_empty());
     }
 
-    /// The MCP `initialize` response must advertise the same version the
-    /// CLI reports via `--version`. This pins the "single source of truth"
-    /// contract: both come from `CARGO_PKG_VERSION`.
     #[test]
     fn initialize_reports_the_crate_version() {
         let ctx = crate::context::CommandContext::new(

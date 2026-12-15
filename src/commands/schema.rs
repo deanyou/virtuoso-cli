@@ -1,9 +1,4 @@
 //! `vcli schema` — machine-readable description of the CLI surface.
-//!
-//! The schema is **derived from the clap command tree** the parser itself
-//! uses, so `--all` can never drift from the commands the binary actually
-//! exposes. It used to be a hand-written subset that covered 5 of the 22
-//! top-level commands while the help text claimed "the full command tree".
 
 use clap::builder::ArgAction;
 use clap::{Arg, Command};
@@ -11,7 +6,6 @@ use serde_json::{json, Map, Value};
 use std::any::TypeId;
 use std::path::PathBuf;
 
-/// Exit codes the CLI can return — mirrors `src/exit_codes.rs`.
 fn exit_codes() -> Value {
     json!({
         "0": "success",
@@ -26,18 +20,11 @@ fn exit_codes() -> Value {
 
 /// JSON type name for a clap argument.
 ///
-/// clap does not hand out the Rust type of an argument, but
-/// `ValueParser::type_id()` returns an id that compares equal to a
-/// `std::any::TypeId`, which recovers the concrete type without naming
-/// clap's internal `AnyValueId`. That type's `Debug` output would have been
-/// the easy way in, but it is only populated in debug builds — reading it
-/// would make the schema differ between a debug and a release binary.
+/// clap's `AnyValueId` `Debug` output is only populated in debug builds.
 fn arg_type(arg: &Arg) -> &'static str {
-    // A closed set of values is an enum whatever the Rust type behind it.
     if !arg.get_possible_values().is_empty() {
         return "enum";
     }
-    // `SetTrue`/`SetFalse` are boolean switches by construction.
     match arg.get_action() {
         ArgAction::SetTrue | ArgAction::SetFalse => return "bool",
         _ => {}
@@ -78,11 +65,7 @@ fn arg_type(arg: &Arg) -> &'static str {
 
 /// The default value of an argument, typed the way its own parser types it.
 ///
-/// A boolean switch defaults to a JSON boolean and a numeric argument to a
-/// JSON number, so a consumer reads the scalars they are instead of parsing
-/// a string. A stringified `false` is not merely ugly: an agent that copies
-/// the default onto the command line writes `--dry-run=false`, which clap
-/// rejects outright ("unexpected value 'false' for '--dry-run'").
+/// A stringified `false` makes an agent write `--dry-run=false`; clap rejects that.
 fn default_value(arg: &Arg, kind: &str) -> Option<Value> {
     let text = arg
         .get_default_values()
@@ -102,7 +85,6 @@ fn default_value(arg: &Arg, kind: &str) -> Option<Value> {
     }
 }
 
-/// Describe a single clap argument.
 fn arg_schema(arg: &Arg) -> Value {
     let mut m = Map::new();
     let kind = arg_type(arg);
@@ -138,7 +120,6 @@ fn arg_schema(arg: &Arg) -> Value {
     Value::Object(m)
 }
 
-/// Key used for a flag in the schema map: `--long` when present, else `-short`.
 fn flag_key(arg: &Arg) -> Option<String> {
     if let Some(long) = arg.get_long() {
         return Some(format!("--{long}"));
@@ -146,7 +127,6 @@ fn flag_key(arg: &Arg) -> Option<String> {
     arg.get_short().map(|c| format!("-{c}"))
 }
 
-/// Extract the `Examples:` block from a clap about/long_about text.
 fn examples_from_about(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut in_block = false;
@@ -162,8 +142,6 @@ fn examples_from_about(text: &str) -> Vec<String> {
         if trimmed.is_empty() {
             continue;
         }
-        // Example lines are indented under the "Examples:" header; the first
-        // non-indented line ends the block.
         if line.starts_with(' ') || line.starts_with('\t') {
             out.push(trimmed.to_string());
         } else {
@@ -173,7 +151,6 @@ fn examples_from_about(text: &str) -> Vec<String> {
     out
 }
 
-/// Short one-line description for a command.
 fn command_description(cmd: &Command) -> String {
     if let Some(about) = cmd.get_about() {
         let text = about.to_string();
@@ -193,7 +170,6 @@ fn command_description(cmd: &Command) -> String {
     String::new()
 }
 
-/// Convert a clap command (and its subtree) into the schema JSON shape.
 fn command_schema(cmd: &Command) -> Value {
     let mut m = Map::new();
 
@@ -205,8 +181,6 @@ fn command_schema(cmd: &Command) -> Value {
     let mut flags = Map::new();
     let mut args = Map::new();
     for arg in cmd.get_arguments() {
-        // Implicit args clap adds for itself are not part of the user-facing
-        // contract, and hidden args are internal.
         if arg.is_hide_set() {
             continue;
         }
@@ -264,7 +238,6 @@ pub fn build(cli: &Command) -> Value {
         commands.insert(sub.get_name().to_string(), command_schema(sub));
     }
 
-    // Global flags are declared on the root and inherited everywhere.
     let mut global_flags = Map::new();
     for arg in cli.get_arguments() {
         if !arg.is_global_set() || arg.is_hide_set() {
