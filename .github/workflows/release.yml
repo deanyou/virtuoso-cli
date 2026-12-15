@@ -39,7 +39,7 @@ jobs:
           rm -f dist/vcli dist/vtui
           chmod +x dist/*
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-linux-x86_64
           path: dist/*
@@ -65,7 +65,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y qemu-user
           qemu-aarch64 resources/daemons/virtuoso-daemon-aarch64 --version
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-linux-aarch64
           path: dist/*
@@ -93,7 +93,7 @@ jobs:
           cp target/release/virtuoso-daemon   dist/virtuoso-daemon-${TAG}-macos-aarch64
           chmod +x dist/*
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-macos-aarch64
           path: dist/*
@@ -121,7 +121,7 @@ jobs:
           cp target/release/vtui.exe            dist/vtui-${TAG}-windows-x86_64.exe
           cp target/release/virtuoso-daemon.exe dist/virtuoso-daemon-${TAG}-windows-x86_64.exe
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows-x86_64
           path: dist/*
