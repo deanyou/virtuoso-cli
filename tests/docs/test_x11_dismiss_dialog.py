@@ -240,6 +240,152 @@ class VirtuosoClassTests(unittest.TestCase):
         self.assertFalse(x11d._is_virtuoso_class([]))
 
 
+class RootChildEnumerationTests(unittest.TestCase):
+    """The child-count header of `xwininfo -root -children` varies with the count.
+
+    Real outputs captured from an Xvfb server (Xvfb 21.1.7):
+
+        0 children:   "     0 children."
+        1 child:      "     1 child:"
+        2 children:   "     2 children:"
+
+    The old parser looked for the word "children" together with a colon, so
+    the single-child case ("1 child:") lost its only window and the
+    zero-child case ("0 children.") was matched only by accident of its
+    trailing period.
+    """
+
+    ZERO_TREE = (
+        "xwininfo: Window id: 0x200 (the root window) (has no name)\n"
+        "\n"
+        "  Root window id: 0x200 (the root window) (has no name)\n"
+        "  Parent window id: 0x0 (none)\n"
+        "     0 children.\n"
+        "\n"
+        "\n"
+    )
+
+    ONE_TREE = (
+        "xwininfo: Window id: 0x200 (the root window) (has no name)\n"
+        "\n"
+        "  Root window id: 0x200 (the root window) (has no name)\n"
+        "  Parent window id: 0x0 (none)\n"
+        "     1 child:\n"
+        '     0x20001e "xterm": ("xterm" "XTerm")  619x654+10+10  +10+10\n'
+        "\n"
+        "\n"
+    )
+
+    TWO_TREE = (
+        "xwininfo: Window id: 0x200 (the root window) (has no name)\n"
+        "\n"
+        "  Root window id: 0x200 (the root window) (has no name)\n"
+        "  Parent window id: 0x0 (none)\n"
+        "     2 children:\n"
+        '     0x40001e "xterm": ("xterm" "XTerm")  739x784+30+30  +30+30\n'
+        '     0x20001e "xterm": ("xterm" "XTerm")  619x654+10+10  +10+10\n'
+        "\n"
+        "\n"
+    )
+
+    def test_zero_children_yields_no_windows(self):
+        self.assertEqual(x11d._child_window_lines(self.ZERO_TREE), [])
+
+    def test_single_child_is_not_dropped(self):
+        lines = x11d._child_window_lines(self.ONE_TREE)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].strip().startswith("0x20001e"))
+
+    def test_two_children_are_both_listed(self):
+        lines = x11d._child_window_lines(self.TWO_TREE)
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].strip().startswith("0x40001e"))
+        self.assertTrue(lines[1].strip().startswith("0x20001e"))
+
+    def test_preamble_lines_are_never_windows(self):
+        for tree in (self.ZERO_TREE, self.ONE_TREE, self.TWO_TREE):
+            for line in x11d._child_window_lines(tree):
+                self.assertFalse(line.startswith("Root window id"))
+
+    def test_missing_header_yields_no_windows(self):
+        self.assertEqual(x11d._child_window_lines("garbage\n"), [])
+
+    def test_root_frames_counts_every_child(self):
+        import subprocess as sp
+
+        original = sp.check_output
+
+        def fake(cmd, **kwargs):
+            if cmd[:3] == ["xwininfo", "-root", "-children"]:
+                return self.ONE_TREE.encode()
+            return original(cmd, **kwargs)
+
+        sp.check_output = fake
+        self.addCleanup(setattr, sp, "check_output", original)
+        frames = x11d._root_frames()
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0]["id"], "0x20001e")
+
+    def test_root_frames_counts_multiple_children(self):
+        import subprocess as sp
+
+        original = sp.check_output
+
+        def fake(cmd, **kwargs):
+            if cmd[:3] == ["xwininfo", "-root", "-children"]:
+                return self.TWO_TREE.encode()
+            return original(cmd, **kwargs)
+
+        sp.check_output = fake
+        self.addCleanup(setattr, sp, "check_output", original)
+        frames = x11d._root_frames()
+        self.assertEqual([f["id"] for f in frames], ["0x40001e", "0x20001e"])
+
+    def test_find_dialogs_sees_a_single_child(self):
+        """`find_dialogs` reads the same header and lost the only child too.
+
+        The frame carries the virtuoso WM class, so the dialog is found once
+        the header is recognized, whatever the child count is.
+        """
+        import subprocess as sp
+
+        original = sp.check_output
+        frame_tree = (
+            "xwininfo: Window id: 0x200 (the root window) (has no name)\n"
+            "\n"
+            "  Root window id: 0x200 (the root window) (has no name)\n"
+            "  Parent window id: 0x0 (none)\n"
+            "     1 child:\n"
+            '     0x20001e "Save Changes": ("virtuoso" "virtuoso")  300x140+10+10  +10+10\n'
+            "\n"
+        )
+
+        def fake(cmd, **kwargs):
+            if cmd[:3] == ["xwininfo", "-root", "-children"]:
+                return frame_tree.encode()
+            if cmd[:2] == ["xwininfo", "-id"] and "-tree" in cmd:
+                return (
+                    '     0x20001e "Save Changes": ("virtuoso" "virtuoso")  300x140+10+10\n'
+                ).encode()
+            if cmd[:2] == ["xwininfo", "-id"]:
+                return (
+                    "xwininfo: Window id: 0x20001e \"Save Changes\"\n"
+                    "  Absolute upper-left X:  10\n"
+                    "  Absolute upper-left Y:  10\n"
+                    "  Width: 300\n"
+                    "  Height: 140\n"
+                    "  Map State: IsViewable\n"
+                ).encode()
+            if cmd[:2] == ["xprop", "-id"]:
+                return b"WM_TRANSIENT_FOR:  not found.\n"
+            return original(cmd, **kwargs)
+
+        sp.check_output = fake
+        self.addCleanup(setattr, sp, "check_output", original)
+        dialogs = x11d.find_dialogs(":99")
+        self.assertEqual([d["window_id"] for d in dialogs], ["0x20001e"])
+
+
 class ParseArgsTests(unittest.TestCase):
     """The Rust caller appends `XAUTHORITY=<path>` as a bare argument.
 
