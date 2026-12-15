@@ -140,7 +140,7 @@ jobs:
         env:
           TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         run: |
-          docker run --rm -v "$PWD/dist:/dist:ro" rockylinux:9 bash -euo pipefail -c '
+          docker run --rm -e TAG -v "$PWD/dist:/dist:ro" rockylinux:9 bash -euo pipefail -c '
             ldd /dist/vcli-${TAG}-linux-x86_64
             ldd /dist/vtui-${TAG}-linux-x86_64
             /dist/vcli-${TAG}-linux-x86_64 --version
