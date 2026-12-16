@@ -92,7 +92,7 @@ def _redact(value: Any, depth: int = 0) -> Any:
     if isinstance(value, dict):
         out = {}
         for k, v in value.items():
-            if isinstance(k, str) and k.lower() in _SENSITIVE_KEYS:
+            if isinstance(k, str) and k.lower() in _SENSITIVE_KEYS and not isinstance(v, bool):
                 out[k] = "<redacted>"
             else:
                 out[k] = _redact(v, depth + 1)

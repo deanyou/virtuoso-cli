@@ -96,3 +96,26 @@ python3 -m unittest discover tests
 
 - [Scenario Schema](references/scenario-schema.md)
 - [xdotool Cheatsheet](references/xdotool-cheatsheet.md)
+
+## Verify several database counts in one live request
+
+Use this verifier on a live step when the active edit cellview should match
+the scenario's library, cell and view. Include only the counts you need.
+
+```json
+{
+  "predicate": "cellview_counts",
+  "expected": {"instances": 8, "nets": 6, "terminals": 3, "shapes": 12}
+}
+```
+
+The runner sends one session-bound `skill exec --readonly` request. The
+selected VCLI host must already allow raw SKILL execution. An unavailable
+Bridge, a missing edit view or an unreadable response yields UNAVAILABLE.
+A different design or any count mismatch yields FAILED. Use simple names
+without quoted or escaped characters. Counts alone cannot establish wiring
+correctness or prove that a particular GUI event caused the observed state.
+
+Live WINDOW_WAIT polls immediately, then waits 50, 100, 200, 400 and at
+most 500 ms between probes. Each probe uses the remaining wait budget.
+The verifier still makes an independent observation after the wait.

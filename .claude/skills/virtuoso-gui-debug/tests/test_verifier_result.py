@@ -63,6 +63,8 @@ if __name__ == "__main__":
     check("token redacted", redacted["nested"]["token"] == "<redacted>")
     check("title preserved", redacted["title"] == "CIW")
     check("nested ok preserved", redacted["nested"]["ok"] is True)
+    flags = _redact({"key": False})
+    check("bool under sensitive key preserved", flags["key"] is False)
 
     print("\n=== Test 5: Trace serialization ===")
     r = VerifierResult(

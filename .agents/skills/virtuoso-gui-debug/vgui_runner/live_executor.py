@@ -22,8 +22,11 @@ import time
 import uuid
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
+from .command_runner import SshRunner
+from .cellview_counts import verify_counts
+from .verifier_result import VerifierResult
 from .engine import Executor
 from .model import Operation, Scenario, Step
 
@@ -62,6 +65,7 @@ _DISMISS_DIALOG_OP = Operation.DISMISS_DIALOG
 
 _TIMEOUT_PRECHECK = 30
 _TIMEOUT_ACTION = 60
+_TIMEOUT_WAIT_MARGIN = 30
 
 
 class LockHeldError(Exception):
@@ -176,6 +180,7 @@ class LiveExecutor(Executor):
         # Run state — only set after precheck validates identity.
         self._lock: Optional[_DisplayLock] = None
         self.window_id: Optional[str] = None
+        self._cellview = None
         self._baseline_taken = False
         self._scenario_display: Optional[str] = None
         self._scenario_pid: int = 0
@@ -206,20 +211,18 @@ class LiveExecutor(Executor):
         try:
             data = json.loads(stdout)
         except (json.JSONDecodeError, ValueError):
-            # Some vcli subcommands emit INFO log lines (with ANSI escapes)
-            # before the JSON payload. Find the first line that starts a
-            # JSON object/array and parse from there.
+            # Only objects are valid replies. Skip [INFO] lines without
+            # rebuilding the entire remaining output for each log record.
             data = None
-            lines = stdout.splitlines()
-            for idx, line in enumerate(lines):
-                stripped = line.lstrip()
-                if stripped.startswith("{") or stripped.startswith("["):
-                    candidate = "\n".join(lines[idx:])
-                    try:
-                        data = json.loads(candidate)
-                        break
-                    except (json.JSONDecodeError, ValueError):
-                        continue
+            decoder = json.JSONDecoder()
+            for start in re.finditer(r'(?m)^[ \t]*(?=\{\s*["}])', stdout):
+                try:
+                    candidate, end = decoder.raw_decode(stdout, start.end())
+                except ValueError:
+                    continue
+                if end == len(stdout):
+                    data = candidate
+                    break
             if data is None:
                 raise RuntimeError(f"unparseable output: {stdout[:200]}")
         if not isinstance(data, dict):
@@ -246,6 +249,8 @@ class LiveExecutor(Executor):
 
     def precheck(self, scenario: Scenario) -> Optional[Dict[str, Any]]:
         try:
+            if scenario.session_id != self._session_id:
+                return {"error": "scenario session mismatch"}
             # 1. session list: must exist, port must match, PID must be positive
             data = self._run_json(
                 self._vcli_argv("session", "list"), _TIMEOUT_PRECHECK
@@ -279,73 +284,7 @@ class LiveExecutor(Executor):
                     )
                 }
 
-            # Fast path: when --window-id is provided, query the display via vcli
-            # and check whether that window_id is present and bound to the
-            # effective PID.  If exactly one match is found, take it directly —
-            # this skips the multi-window disambiguation error and the full
-            # candidate-loop below.  On any mismatch (0 matches, PID conflict,
-            # multiple windows for the same PID), fall through to the slow path.
-            # Uses Rust binary boundary (vcli) per architecture constraint; no
-            # direct xdotool calls.
-            effective_pid = session_pid or scenario.pid
-            _fast_ok = False
-            if self._explicit_window_id:
-                try:
-                    win_data = self._run_json(
-                        self._vcli_argv(
-                            "window", "list-windows-x11",
-                            "--display", scenario.display,
-                        ),
-                        _TIMEOUT_PRECHECK,
-                    )
-                    reported_display = win_data.get("display")
-                    # Root-level DISPLAY check: the X server answering must
-                    # match what the scenario expects.  A mismatch means the
-                    # server is probing the wrong display and must not be used.
-                    if reported_display and reported_display != scenario.display:
-                        return {
-                            "error": (
-                                f"DISPLAY mismatch: scenario expects {scenario.display}, "
-                                f"X11 server reports {reported_display}"
-                            )
-                        }
-                    wins = win_data.get("windows", [])
-                    # Filter to windows matching the explicit window_id, the
-                    # effective PID, and the scenario's DISPLAY.  A non-unique
-                    # match (0 or >1) falls through to the slow path for
-                    # proper error messages.
-                    matches = [
-                        w for w in wins
-                        if (w.get("dismiss_id") or w.get("window_id"))
-                           == self._explicit_window_id
-                        and w.get("pid") == effective_pid
-                        and (w.get("display") or reported_display) == scenario.display
-                    ]
-                    if len(matches) == 1:
-                        win = matches[0]
-                        geom = win.get("geometry", {})
-                        self._window_width = geom.get("w", 800)
-                        self._window_height = geom.get("h", 600)
-                        self.window_id = self._explicit_window_id
-                        self._scenario_display = (
-                            reported_display or scenario.display
-                        )
-                        self._scenario_pid = int(effective_pid)
-                        _fast_ok = True
-                except Exception:  # noqa: BLE001 — fall back to slow path
-                    pass
-            if _fast_ok:
-                lock = _DisplayLock(scenario.display)
-                try:
-                    lock.acquire()
-                except LockHeldError as exc:
-                    return {"error": f"lock conflict: {exc}"}
-                self._lock = lock
-                return None
-
-            # Slow path: full display scan, PID binding, multi-window
-            #    disambiguation, and DISPLAY validation.  Reaches here when
-            #    --window-id was not provided or the fast-path match was ambiguous.
+            # Resolve the target against a single DISPLAY snapshot.
             windows_data = self._run_json(
                 self._vcli_argv(
                     "window", "list-windows-x11", "--display", scenario.display
@@ -401,6 +340,9 @@ class LiveExecutor(Executor):
                                 f"{effective_pid} on DISPLAY {scenario.display}"
                             )
                         }
+                    if len(matched) != 1:
+                        return {"error": f"ambiguous --window-id {self._explicit_window_id} "
+                                         f"for PID {effective_pid} on DISPLAY {scenario.display}"}
                     candidates = matched
                 elif len(candidates) > 1:
                     return {
@@ -428,6 +370,7 @@ class LiveExecutor(Executor):
             except LockHeldError as exc:
                 return {"error": f"lock conflict: {exc}"}
             self._lock = lock
+            self._cellview = scenario.cellview
             return None
         except Exception as exc:  # noqa: BLE001 — fail closed with structured error
             return _sanitize_error({"error": str(exc)})
@@ -482,14 +425,19 @@ class LiveExecutor(Executor):
         except Exception as exc:  # noqa: BLE001
             return _sanitize_error({"error": str(exc)}, step)
 
-    def verify(self, step: Step, attempt: int) -> Optional[Dict[str, Any]]:
+    def verify(self, step: Step, attempt: int) -> Union[VerifierResult, Dict[str, Any], None]:
         if self.window_id is None or self._lock is None:
             return {"error": "verify requires a successful precheck"}
         predicate = step.verifier.get("predicate", "")
         expected = step.verifier.get("expected")
         try:
-            # Both supported predicates are window-visibility checks resolved
-            # via the vcli list-windows-x11 query (database-first path).
+            if predicate == "cellview_counts":
+                def query(expr):
+                    return self._run_json(
+                        self._vcli_argv_with_session("skill", "exec", "--readonly", expr),
+                        min(step.timeout_seconds, _TIMEOUT_ACTION),
+                    )
+                return verify_counts(step, attempt, self._cellview, query)
             if predicate == "window_exists":
                 windows_data = self._run_json(
                     self._vcli_argv(
@@ -669,6 +617,8 @@ class LiveExecutor(Executor):
         if self._lock is not None:
             self._lock.release()
             self._lock = None
+        if isinstance(self._runner, SshRunner):
+            self._runner.close()
 
     def __del__(self) -> None:
         # Best-effort: release the flock so sequential tests in the same process
@@ -713,7 +663,6 @@ class LiveExecutor(Executor):
         fname = Path(remote_path).name
         local_path = self._output_dir / fname
         try:
-            from .command_runner import SshRunner
             if isinstance(self._runner, SshRunner):
                 scp_result = self._runner.scp_download(remote_path, str(local_path))
                 if scp_result.exit_code != 0:
@@ -781,7 +730,6 @@ class LiveExecutor(Executor):
             if remote_path:
                 fname = _os.path.basename(remote_path)
                 local_path = self._output_dir / fname
-                from .command_runner import SshRunner
                 if isinstance(self._runner, SshRunner):
                     scp_result = self._runner.scp_download(
                         remote_path, str(local_path)
@@ -993,34 +941,93 @@ class LiveExecutor(Executor):
         # assignments; complex expressions may need longer (use step timeout).
         _time.sleep(1.5)
 
+    def _observed_visibility(self, data: Dict[str, Any],
+                             title: Optional[str] = None) -> Optional[bool]:
+        windows = data.get("windows")
+        if (data.get("status", "success") != "success" or data.get("error")
+                or data.get("display") != self._scenario_display
+                or not isinstance(windows, list) or data.get("count", len(windows)) != len(windows)):
+            return None
+        found = False
+        visible = False
+        for window in windows:
+            if not isinstance(window, dict):
+                return None
+            wid = window.get("dismiss_id") or window.get("window_id")
+            if not isinstance(wid, str) or not wid:
+                return None
+            if title:
+                # A dialog can have a different id from the bound main window.
+                if not isinstance(window.get("title"), str):
+                    return None
+                if title not in window["title"]:
+                    continue
+                if ((window.get("display") or data["display"]) != self._scenario_display
+                        or not isinstance(window.get("visible"), bool)):
+                    return None
+                if window["visible"]:
+                    pid = window.get("pid")
+                    if type(pid) is not int or pid <= 0:
+                        return None
+                    visible = visible or pid == self._scenario_pid
+            elif wid == self.window_id:
+                if (found or window.get("pid") != self._scenario_pid
+                        or (window.get("display") or data["display"]) != self._scenario_display
+                        or not isinstance(window.get("visible"), bool)):
+                    return None
+                found = True
+                visible = window["visible"]
+        return visible
+
     def _wait_for_window(self, step: Step) -> Optional[Dict[str, Any]]:
+        # Rust can keep the remote X11 helper alive while waiting for a title.
+        # This avoids spawning one SSH/CLI/X11 probe per backoff interval.
+        state = step.arguments.get("state", "visible")
+        if state == "visible" and step.arguments.get("window_title"):
+            argv = self._vcli_argv(
+                "window", "action-x11",
+                "--window-id", self.window_id or "",
+                "--display", self._scenario_display or ":0",
+                "--operation", "wait",
+                "--text", step.arguments["window_title"],
+                "--timeout", str(step.timeout_seconds),
+            )
+            argv += ["--pid", str(self._scenario_pid)]
+            try:
+                result = self._run_json(argv, step.timeout_seconds + _TIMEOUT_WAIT_MARGIN)
+            except Exception as exc:  # noqa: BLE001
+                return {"error": f"window wait failed: {exc}"}
+            if (result.get("operation") != "wait" or result.get("error")
+                    or result.get("display") != self._scenario_display
+                    or result.get("pid") != self._scenario_pid
+                    or result.get("window_id") != self.window_id
+                    or result.get("status") not in ("success", "failure")):
+                return {"error": "invalid or mismatched window wait response"}
+            if result["status"] == "success":
+                return None
+            return {"error": f"window did not become visible within {step.timeout_seconds}s"}
+
         # Condition polling, not a fixed sleep: poll window visibility until
         # the requested state or the step timeout.
-        state = step.arguments.get("state", "visible")
         deadline = time.monotonic() + step.timeout_seconds
-        while time.monotonic() < deadline:
+        delay = 0.05
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                windows_data = self._run_json(
-                    self._vcli_argv(
-                        "window",
-                        "list-windows-x11",
-                        "--display",
-                        self._scenario_display or ":0",
-                    ),
-                    _TIMEOUT_PRECHECK,
+                data = self._run_json(
+                    self._vcli_argv("window", "list-windows-x11", "--display",
+                                    self._scenario_display or ":0"),
+                    min(_TIMEOUT_PRECHECK, remaining),
                 )
-            except Exception:  # noqa: BLE001 — transient poll failure
-                time.sleep(0.5)
-                continue
-            windows = windows_data.get("windows", [])
-            visible = any(
-                (w.get("dismiss_id") or w.get("window_id")) == self.window_id
-                and w.get("visible", False)
-                for w in windows
-            )
-            if (state == "visible") == visible:
+            except Exception:
+                data = {}
+            visible = self._observed_visibility(data, step.arguments.get("window_title"))
+            if visible is (state == "visible") and time.monotonic() < deadline:
                 return None
-            time.sleep(0.5)
+            time.sleep(max(0, min(delay, deadline - time.monotonic())))
+            delay = min(0.5, delay * 2)
         return {"error": f"window did not become {state} within {step.timeout_seconds}s"}
 
     def _dismiss_dialog(self, step: Step) -> Optional[Dict[str, Any]]:
