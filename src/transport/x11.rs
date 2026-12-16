@@ -5531,6 +5531,7 @@ mod tests {
     #[test]
     fn wait_json_matches_runner_contract() {
         let transport = RecordingTransport::new();
+        transport.set_process_table(":0", None);
         transport.enqueue_response(mk_result("", "", 0));
         let mut anchor = parse_window_list(&wait_win_json("0x2e01f16", "Virtuoso"), ":0", None);
         anchor[0].pid = Some(45173);
@@ -5554,7 +5555,7 @@ mod tests {
         let expected: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/x11_wait.json")).unwrap();
         assert_eq!(serde_json::to_value(result).unwrap(), expected);
-        assert_eq!(transport.commands.lock().unwrap().len(), 2);
+        assert_eq!(transport.commands.lock().unwrap().len(), 3);
     }
 
     #[test]
