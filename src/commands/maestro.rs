@@ -2459,8 +2459,7 @@ fn job_list_in(
 
 /// Tail the simulation log for a Maestro job.
 ///
-/// Reads `<run_dir>/psf/spectre.out` via RemoteTransport download_dir.
-/// Falls back to local file if run_dir is local.
+/// Read the local Spectre log backwards, or run tail on the remote host.
 pub fn job_logs(job_id: &str, tail: Option<usize>) -> Result<Value> {
     let store = MaestroJobStore::new()?;
     let job = store
@@ -2480,9 +2479,10 @@ pub fn job_logs(job_id: &str, tail: Option<usize>) -> Result<Value> {
         if !log_path.exists() {
             return Err(VirtuosoError::NotFound(format!("{}", log_path.display())));
         }
-        let content = std::fs::read_to_string(&log_path)?;
-        let lines: Vec<&str> = content.lines().rev().take(n).collect();
-        let tail_lines: Vec<String> = lines.into_iter().rev().map(String::from).collect();
+        let tail_lines =
+            crate::streaming::tail::matching(std::fs::File::open(&log_path)?, n, |line| {
+                Some(line.to_owned())
+            })?;
         return Ok(json!({
             "job_id": job_id,
             "run_dir": run_dir,
