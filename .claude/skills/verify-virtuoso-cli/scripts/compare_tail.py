@@ -9,7 +9,9 @@ the comparison passes while nothing was read. So the order is fixed.
   1. Every invocation must exit 0.
   2. The full read of each log must yield the expected line count, on both
      builds, before any payload is compared.
-  3. Only then are the payloads compared byte for byte.
+  3. Each tail size must yield min(tail, expected line count) lines on both
+     builds; an empty answer from both is still a failed read.
+  4. Only then are the payloads compared byte for byte.
 
 Usage:
 
@@ -75,8 +77,8 @@ def read_checked(binary, job_id, tail, cache_dir, expected_lines=None):
         )
     if expected_lines is not None and len(lines) != expected_lines:
         raise CheckFailed(
-            "%s read %d lines for job %s, expected %d"
-            % (binary, len(lines), job_id, expected_lines)
+            "%s read %d lines for job %s tail %d, expected %d"
+            % (binary, len(lines), job_id, tail, expected_lines)
         )
     return out
 
@@ -126,6 +128,13 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
 
+    if os.path.realpath(args.candidate) == os.path.realpath(args.baseline):
+        print(
+            "FAIL: --candidate and --baseline resolve to the same file: %s"
+            % args.candidate
+        )
+        return 1
+
     tails = args.tail if args.tail else [0, 1, 16, 17, 100]
 
     for label, job_id, expected in args.log:
@@ -142,8 +151,13 @@ def main(argv=None):
             print("   full read: %d lines on both builds" % expected)
 
             for tail in tails:
-                baseline = read_checked(args.baseline, job_id, tail, args.cache_dir)
-                candidate = read_checked(args.candidate, job_id, tail, args.cache_dir)
+                want = min(tail, expected)
+                baseline = read_checked(
+                    args.baseline, job_id, tail, args.cache_dir, want
+                )
+                candidate = read_checked(
+                    args.candidate, job_id, tail, args.cache_dir, want
+                )
                 if baseline != candidate:
                     raise CheckFailed(
                         "%s tail %d differs from baseline" % (args.candidate, tail)
