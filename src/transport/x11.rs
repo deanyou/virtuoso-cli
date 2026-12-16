@@ -1531,7 +1531,7 @@ fn action_x11_cached(
     let (helper, env, windows, display_prefix) = if let Some(ctx) = cached {
         // A batch's initial snapshot predates the actions that may open/close a dialog.
         let windows = if let Some(deadline) = wait_deadline {
-            wait_snapshot(runner, &ctx.helper, &ctx.env, deadline)?
+            wait_initial_snapshot(runner, &ctx.helper, &ctx.env, deadline)?
         } else {
             ctx.windows.clone()
         };
@@ -1552,7 +1552,7 @@ fn action_x11_cached(
             .clone();
 
         let windows = if let Some(deadline) = wait_deadline {
-            wait_snapshot(runner, &helper, &env, deadline)?
+            wait_initial_snapshot(runner, &helper, &env, deadline)?
         } else {
             let cmd = build_helper_cmd_list_windows(&helper, display, env.xauthority.as_deref());
             let out = runner.run_command(&CommandRequest::with_exec_timeout(
@@ -3043,10 +3043,11 @@ fn wait_snapshot(
     let display = env.display.as_deref().unwrap_or_default();
     let cmd = build_helper_cmd_list_windows(helper, display, env.xauthority.as_deref());
     let mut req = CommandRequest::new(cmd, deadline);
-    if deadline.is_expired() {
+    let remaining = deadline.remaining();
+    if remaining.is_zero() {
         return Err(VirtuosoError::Timeout(0));
     }
-    req.timeout = Some(Duration::from_secs(deadline.remaining_secs()));
+    req.timeout = Some(remaining);
     let out = runner.run_command(&req)?;
     if !out.success && !helper_exited_no_dialogs(&out, out.stdout.trim().is_empty()) {
         return Err(VirtuosoError::Execution("X11 wait probe failed".into()));
@@ -3056,6 +3057,28 @@ fn wait_snapshot(
         display,
         env.xauthority.as_ref(),
     ))
+}
+
+fn wait_initial_snapshot(
+    runner: &dyn RemoteTransport,
+    helper: &str,
+    env: &X11Env,
+    deadline: Deadline,
+) -> Result<Vec<WindowInfo>> {
+    let mut delay = Duration::from_millis(50);
+    loop {
+        match wait_snapshot(runner, helper, env, deadline) {
+            Ok(windows) => return Ok(windows),
+            Err(e @ VirtuosoError::Timeout(_)) => {
+                if deadline.is_expired() {
+                    return Err(e);
+                }
+                std::thread::sleep(deadline.remaining().min(delay));
+                delay = (delay * 2).min(Duration::from_millis(500));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn wait_for_window_pattern(
@@ -3084,15 +3107,21 @@ fn wait_for_window_pattern(
         if deadline.is_expired() {
             break;
         }
-        let fresh = match wait_snapshot(runner, helper, env, deadline) {
-            Ok(fresh) => fresh,
-            Err(VirtuosoError::Timeout(_)) => break,
+        match wait_snapshot(runner, helper, env, deadline) {
+            Ok(fresh) => {
+                if matches(&fresh) {
+                    return Ok(!deadline.is_expired());
+                }
+                delay = (delay * 2).min(Duration::from_millis(500));
+            }
+            Err(VirtuosoError::Timeout(_)) => {
+                if deadline.is_expired() {
+                    break;
+                }
+                delay = (delay * 2).min(Duration::from_millis(500));
+            }
             Err(e) => return Err(e),
-        };
-        if matches(&fresh) {
-            return Ok(!deadline.is_expired());
         }
-        delay = (delay * 2).min(Duration::from_millis(500));
     }
     Ok(false)
 }
@@ -3428,10 +3457,11 @@ impl RemoteTransport for LocalTransport {
             if elapsed >= req.deadline.0.saturating_duration_since(start) {
                 let _ = child.kill();
                 let _ = child.wait();
+                let timed_out = start.elapsed();
                 return Err(
                     crate::transport::contract::TransportError::ExecutionTimeout {
                         request: req.id.clone(),
-                        after_secs: start.elapsed().as_secs(),
+                        after_secs: timed_out.as_secs() + u64::from(timed_out.subsec_nanos() > 0),
                         remote_terminated: false,
                     },
                 );
@@ -3445,10 +3475,11 @@ impl RemoteTransport for LocalTransport {
             if wait_for.is_zero() {
                 let _ = child.kill();
                 let _ = child.wait();
+                let timed_out = start.elapsed();
                 return Err(
                     crate::transport::contract::TransportError::ExecutionTimeout {
                         request: req.id.clone(),
-                        after_secs: start.elapsed().as_secs(),
+                        after_secs: timed_out.as_secs() + u64::from(timed_out.subsec_nanos() > 0),
                         remote_terminated: false,
                     },
                 );
@@ -3524,6 +3555,7 @@ impl RemoteTransport for LocalTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn scroll_operation_roundtrips_str() {
@@ -4618,6 +4650,8 @@ mod tests {
         commands: std::sync::Mutex<Vec<String>>,
         timeouts: std::sync::Mutex<Vec<Option<Duration>>>,
         responses: std::sync::Mutex<Vec<CommandResult>>,
+        timeout_errors: std::sync::Mutex<std::collections::VecDeque<u64>>,
+        sticky_timeout: std::sync::atomic::AtomicBool,
         /// Payloads handed out by `download_file` — the fetched artifact.
         downloads: std::sync::Mutex<Vec<Vec<u8>>>,
         /// The process table `detect_envs` reads. Empty = no virtuoso process.
@@ -4631,6 +4665,13 @@ mod tests {
         /// Enqueue a response for the next command(s).
         fn enqueue_response(&self, r: CommandResult) {
             self.responses.lock().unwrap().push(r);
+        }
+        fn enqueue_timeout_error(&self, after_secs: u64) {
+            self.timeout_errors.lock().unwrap().push_back(after_secs);
+        }
+        fn set_sticky_timeout(&self) {
+            self.sticky_timeout
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         /// The process table `detect_envs` reads: one virtuoso on `display`
         /// with `cookie`, or nothing at all.
@@ -4679,6 +4720,27 @@ mod tests {
                     success: true,
                     duration: Duration::ZERO,
                 });
+            }
+            if self
+                .sticky_timeout
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(
+                    crate::transport::contract::TransportError::ExecutionTimeout {
+                        request: req.id.clone(),
+                        after_secs: 0,
+                        remote_terminated: true,
+                    },
+                );
+            }
+            if let Some(after_secs) = self.timeout_errors.lock().unwrap().pop_front() {
+                return Err(
+                    crate::transport::contract::TransportError::ExecutionTimeout {
+                        request: req.id.clone(),
+                        after_secs,
+                        remote_terminated: true,
+                    },
+                );
             }
             let responses = &mut self.responses.lock().unwrap();
             if responses.is_empty() {
@@ -5608,12 +5670,12 @@ mod tests {
         .unwrap();
         assert!(!matched);
         for timeout in transport.timeouts.lock().unwrap().iter() {
-            assert!(timeout.is_none_or(|d| d >= Duration::from_secs(1)));
+            assert!(timeout.is_some_and(|d| d > Duration::ZERO && d <= Duration::from_millis(300)));
         }
     }
 
     #[test]
-    fn wait_probe_budget_never_truncates_to_zero_seconds() {
+    fn wait_probe_uses_remaining_budget_without_whole_second_floor() {
         let transport = RecordingTransport::new();
         let env = X11Env {
             display: Some(":0".into()),
@@ -5621,9 +5683,224 @@ mod tests {
         };
         let deadline = Deadline::from_now(Duration::from_millis(700));
         let _ = wait_snapshot(&transport, "/tmp/helper.py", &env, deadline).unwrap();
-        assert_eq!(
-            transport.timeouts.lock().unwrap()[0],
-            Some(Duration::from_secs(1))
+        let timeout = transport.timeouts.lock().unwrap()[0].expect("probe timeout set");
+        assert!(
+            timeout > Duration::from_millis(500) && timeout <= Duration::from_millis(700),
+            "probe timeout should be remaining budget, got {timeout:?}"
+        );
+    }
+
+    #[test]
+    fn wait_retries_probe_timeout_while_budget_remains() {
+        let transport = RecordingTransport::new();
+        let env = X11Env {
+            display: Some(":0".into()),
+            xauthority: None,
+        };
+        transport.enqueue_timeout_error(0);
+        let mut anchor = parse_window_list(&wait_win_json("0x2e01f16", "Target"), ":0", None);
+        anchor[0].pid = Some(123);
+        let line = serde_json::to_string(&anchor[0]).unwrap();
+        transport.enqueue_response(mk_result(&line, "", 0));
+        let matched = wait_for_window_pattern(
+            &transport,
+            "/tmp/helper.py",
+            &env,
+            "Target",
+            Some(123),
+            Deadline::from_now(Duration::from_secs(2)),
+            &[],
+        )
+        .unwrap();
+        assert!(matched);
+        assert_eq!(transport.commands.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn wait_initial_snapshot_retries_early_timeout_while_budget_remains() {
+        let transport = RecordingTransport::new();
+        let env = X11Env {
+            display: Some(":0".into()),
+            xauthority: None,
+        };
+        transport.enqueue_timeout_error(0);
+        transport.enqueue_response(mk_result("", "", 0));
+        let windows = wait_initial_snapshot(
+            &transport,
+            "/tmp/helper.py",
+            &env,
+            Deadline::from_now(Duration::from_secs(1)),
+        )
+        .unwrap();
+        assert!(windows.is_empty());
+        assert_eq!(transport.commands.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn wait_initial_snapshot_never_succeeding_keeps_timeout_error() {
+        let transport = RecordingTransport::new();
+        transport.set_sticky_timeout();
+        let env = X11Env {
+            display: Some(":0".into()),
+            xauthority: None,
+        };
+        let err = wait_initial_snapshot(
+            &transport,
+            "/tmp/helper.py",
+            &env,
+            Deadline::from_now(Duration::from_millis(200)),
+        )
+        .expect_err("an initial scan that never succeeds must stay a timeout error");
+        assert!(matches!(err, VirtuosoError::Timeout(_)), "err={err:?}");
+        assert!(!transport.commands.lock().unwrap().is_empty());
+    }
+
+    struct TimedProbeTransport {
+        anchor: Instant,
+        observed_at: Duration,
+        calls: std::sync::Mutex<usize>,
+        timeouts: std::sync::Mutex<Vec<Option<Duration>>>,
+    }
+
+    impl TimedProbeTransport {
+        fn new(anchor: Instant, observed_at: Duration) -> Self {
+            Self {
+                anchor,
+                observed_at,
+                calls: std::sync::Mutex::new(0),
+                timeouts: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl RemoteTransport for TimedProbeTransport {
+        fn test_connection(
+            &self,
+            _deadline: crate::transport::contract::Deadline,
+        ) -> std::result::Result<bool, crate::transport::contract::TransportError> {
+            Ok(true)
+        }
+
+        fn run_command(
+            &self,
+            req: &CommandRequest,
+        ) -> std::result::Result<CommandResult, crate::transport::contract::TransportError>
+        {
+            self.timeouts.lock().unwrap().push(req.timeout);
+            let call = {
+                let mut calls = self.calls.lock().unwrap();
+                *calls += 1;
+                *calls
+            };
+            if call == 1 {
+                return Ok(mk_result("", "", 0));
+            }
+            let wait_needed = self.observed_at.saturating_sub(self.anchor.elapsed());
+            if let Some(limit) = req.timeout {
+                if wait_needed > limit {
+                    std::thread::sleep(limit);
+                    return Err(
+                        crate::transport::contract::TransportError::ExecutionTimeout {
+                            request: req.id.clone(),
+                            after_secs: limit.as_secs(),
+                            remote_terminated: true,
+                        },
+                    );
+                }
+            }
+            std::thread::sleep(wait_needed);
+            let line = wait_win_json("0x2e01f16", "Virtuoso Target");
+            Ok(mk_result(&line, "", 0))
+        }
+
+        fn upload_text(
+            &self,
+            _req: &crate::transport::contract::UploadTextRequest,
+        ) -> std::result::Result<(), crate::transport::contract::TransportError> {
+            Ok(())
+        }
+
+        fn upload_file(
+            &self,
+            _req: &crate::transport::contract::UploadFileRequest,
+        ) -> std::result::Result<(), crate::transport::contract::TransportError> {
+            Ok(())
+        }
+
+        fn download_file(
+            &self,
+            _req: &crate::transport::contract::DownloadFileRequest,
+        ) -> std::result::Result<(), crate::transport::contract::TransportError> {
+            Ok(())
+        }
+
+        fn download_dir(
+            &self,
+            _req: &crate::transport::contract::DownloadDirRequest,
+        ) -> std::result::Result<(), crate::transport::contract::TransportError> {
+            Err(
+                crate::transport::contract::TransportError::UnsupportedOperation(
+                    "download_dir not supported".into(),
+                ),
+            )
+        }
+    }
+
+    #[test]
+    fn wait_matches_title_that_appears_late_within_four_second_budget() {
+        let anchor = Instant::now();
+        let transport = TimedProbeTransport::new(anchor, Duration::from_millis(3500));
+        let env = X11Env {
+            display: Some(":0".into()),
+            xauthority: None,
+        };
+        let deadline = Deadline(anchor + Duration::from_secs(4));
+        let matched = wait_for_window_pattern(
+            &transport,
+            "/tmp/helper.py",
+            &env,
+            "Target",
+            Some(123),
+            deadline,
+            &[],
+        )
+        .unwrap();
+        let elapsed = anchor.elapsed();
+        assert!(
+            matched,
+            "a title appearing at 3.5s must match within a 4s budget; timeouts={:?}",
+            transport.timeouts.lock().unwrap()
+        );
+        assert!(
+            elapsed >= Duration::from_millis(3400) && elapsed <= Duration::from_millis(4600),
+            "elapsed={elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn wait_returns_near_deadline_when_title_never_appears_in_four_second_budget() {
+        let transport = RecordingTransport::new();
+        let env = X11Env {
+            display: Some(":0".into()),
+            xauthority: None,
+        };
+        let start = Instant::now();
+        let deadline = Deadline(start + Duration::from_secs(4));
+        let matched = wait_for_window_pattern(
+            &transport,
+            "/tmp/helper.py",
+            &env,
+            "NoSuchWindow",
+            Some(123),
+            deadline,
+            &[],
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        assert!(!matched);
+        assert!(
+            elapsed >= Duration::from_millis(3500) && elapsed <= Duration::from_millis(4600),
+            "elapsed={elapsed:?}"
         );
     }
 
