@@ -313,7 +313,7 @@ run leaves no tracked file modified.
 
 ## 6. Helpers
 
-Both helpers live in this skill's `scripts/` directory, are executable, and take
+The helpers live in this skill's `scripts/` directory, are executable, and take
 no arguments you have to reverse-engineer.
 
 ### `scripts/doctor.sh`
@@ -362,6 +362,35 @@ It writes `<EVIDENCE_DIR>/<feature-slug>/{action.txt,stdout.txt,stdout.json,stde
 prints the exit code, and exits with vcli's own exit code so it composes in a
 pipeline. It never touches the user's real home: it creates a throwaway `VB_HOME`
 under `/tmp` unless `VB_HOME` is already exported.
+
+### `scripts/compare_tail.py`
+
+Compares two `vcli` builds on Maestro job logs and exits `0` only when every
+read succeeded and every payload matched the baseline byte for byte.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/compare_tail.py" \
+    --candidate ./target/release/vcli \
+    --baseline /tmp/baseline-build/target/release/vcli \
+    --cache-dir /tmp/job-store --log "A:$JOB_A:275" --log "B:$JOB_B:1721" \
+    --tail 0 --tail 1 --tail 16 --tail 17
+```
+
+`--candidate` and `--baseline` must be two different binaries. The script
+rejects inputs that resolve to the same file (including through symlinks),
+because comparing a binary against itself always matches. `--cache-dir` is
+passed to `vcli` as `VB_CACHE_DIR`, so the caller owns the job store and the
+script never writes to it. Each `--log` names the expected line count, which
+the script enforces before it compares anything.
+
+The order of the checks is the point. Two builds that fail the same way produce
+identical bytes, so a byte comparison alone passes while nothing was read. The
+script therefore requires, in this order, that each invocation exits `0`, that
+the full read yields the expected line count on both builds, that each tail
+size yields `min(tail, expected)` lines on both builds (an empty answer from
+both builds for a positive tail is still a failed read), and only then that
+the payloads match. A `tail` size of `0` yields no lines, so the full read uses
+`--full-tail` (1,000,000 by default).
 
 ## Maintenance
 
