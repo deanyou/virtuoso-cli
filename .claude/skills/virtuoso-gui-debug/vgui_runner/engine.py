@@ -318,6 +318,7 @@ class Runner:
                         risk_class=op_risk,
                         error_category=ErrorCategory.UNKNOWN,
                         error_message=str(err)[:200],
+                        result_uncertain=err.get("result_uncertain") is True,
                         elapsed_ms=elapsed_ms,
                         has_rollback=step.rollback is not None,
                     )
