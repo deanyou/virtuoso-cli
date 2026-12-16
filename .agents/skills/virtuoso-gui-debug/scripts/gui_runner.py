@@ -98,6 +98,9 @@ def cmd_validate(scenario_path: Path) -> int:
 
 def build_executor(executor_name, session_id, vcli_path, ssh_host, output_dir, fake_outcomes_path, window_id=None, use_direct=True, **live_options):
     """Construct the executor named by --executor. Returns (executor, error)."""
+    ssh_reuse = live_options.pop("ssh_reuse", False)
+    if ssh_reuse and (executor_name != "live" or not ssh_host):
+        return None, {"status": "error", "error": "--ssh-reuse requires --executor live and --ssh-host"}
     if executor_name == "fake":
         if fake_outcomes_path is not None:
             try:
@@ -124,7 +127,7 @@ def build_executor(executor_name, session_id, vcli_path, ssh_host, output_dir, f
             }
         try:
             if ssh_host:
-                runner = SshRunner(vcli_path=vcli_path, ssh_host=ssh_host)
+                runner = SshRunner(vcli_path=vcli_path, ssh_host=ssh_host, reuse=ssh_reuse)
             else:
                 runner = LocalRunner(vcli_path=vcli_path)
             executor = get_live_executor()(
@@ -238,6 +241,8 @@ def main() -> int:
                      help="Path to the vcli binary (required with --executor live)")
     run.add_argument("--ssh-host", default=None, dest="ssh_host",
                      help="SSH host running vcli (optional with --executor live)")
+    run.add_argument("--ssh-reuse", action="store_true",
+                     help="Share a private OpenSSH connection across this live run")
     run.add_argument("--window-id", default=None, dest="window_id",
                      help="X11 window id (overrides PID discovery; use with live or local executor)")
     run.add_argument("--fake-outcomes", type=Path, default=None,
@@ -273,6 +278,7 @@ def main() -> int:
                 session_id=args.session_id,
                 vcli_path=args.vcli_path,
                 ssh_host=args.ssh_host,
+                ssh_reuse=args.ssh_reuse,
                 fake_outcomes_path=args.fake_outcomes,
                 window_id=args.window_id,
                 use_direct=args.use_direct, batch_ciw=args.batch_ciw,

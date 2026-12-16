@@ -96,7 +96,7 @@ SCROLL_ALLOWED_DIRECTIONS = {"up", "down", "left", "right"}
 # LiveExecutor verify phase. Unknown predicates fail closed at parse time.
 SUPPORTED_PREDICATES = {
     "window_exists", "state_matches", "title_matches", "geometry_matches",
-    "ciw_eval",
+    "ciw_eval", "cellview_counts",
 }
 
 # String-typed argument keys
@@ -346,6 +346,10 @@ class Step:
                 f"allowed: {sorted(SUPPORTED_PREDICATES)}",
                 path,
             )
+        if predicate == "cellview_counts":
+            from .cellview_counts import valid_counts
+            if not valid_counts(verifier["expected"]):
+                raise ScenarioValidationError("expected a nonempty map of supported nonnegative counts", path)
         if not _is_json_value(verifier["expected"]):
             raise ScenarioValidationError(
                 "verifier.expected must be a JSON value",
