@@ -59,10 +59,12 @@ impl Bridge {
     }
 
     fn run(&self, capability: &str, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_vcli"))
-            .env_clear()
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vcli"));
+        cmd.env_clear();
+        #[cfg(windows)]
+        cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+        cmd.env("VB_HOME", self.dir.path())
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("VB_HOME", self.dir.path())
             .env("VB_REMOTE_HOST", "localhost")
             .env("VB_PORT", self.port.to_string())
             .env("VCLI_CAPABILITY", capability)
@@ -227,4 +229,56 @@ fn raw_nil_remains_a_valid_expression_result() {
     assert_success(&out);
     let value: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["output"], "nil");
+}
+
+#[test]
+fn cell_counts_read_identity_and_counts_together() {
+    let bridge = Bridge::new(b"\x02(\"demo\" \"inv\" \"schematic\" 10 8 2 0)");
+    let out = bridge.run("cell", &["cell", "info", "--counts"]);
+    assert_success(&out);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"lib":"demo","cell":"inv","view":"schematic","counts":{"instances":10,"nets":8,"terminals":2,"shapes":0}})
+    );
+    let req = bridge
+        .requests
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(req.matches("length(cv~>").count(), 4);
+    assert_eq!(req.matches("geGetEditCellView()").count(), 1);
+    assert!(req.contains("when(probe cv = RB_SCH_CV)"), "{req}");
+    assert!(bridge.requests.try_recv().is_err());
+}
+
+#[test]
+fn cell_counts_fail_closed_and_plain_info_stays_small() {
+    for response in [
+        b"\x02nil".as_slice(),
+        b"\x02(\"demo\" \"inv\" \"schematic\" 1)",
+        b"\x15failed",
+    ] {
+        let bridge = Bridge::new(response);
+        let out = bridge.run("cell", &["cell", "info", "--counts"]);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("execution_failed"),
+            "{out:?}"
+        );
+        assert!(bridge.requests.try_recv().is_ok(), "{out:?}");
+        assert!(bridge.requests.try_recv().is_err());
+    }
+    let bridge = Bridge::new(b"\x02(\"demo\" \"inv\" \"schematic\")");
+    let out = bridge.run("cell", &["cell", "info"]);
+    assert_success(&out);
+    assert!(!bridge
+        .requests
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .contains("length("));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"lib":"demo","cell":"inv","view":"schematic"})
+    );
 }

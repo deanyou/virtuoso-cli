@@ -279,6 +279,12 @@ pub fn cell_info_skill(lib: &str, cell: &str, view: &str) -> String {
     )
 }
 
+pub(crate) fn info_counts_skill() -> String {
+    use super::schematic_ops::{cv_guard, EDIT_CV};
+    let guard = cv_guard();
+    format!("let((cv) cv = {EDIT_CV} {guard} list(cv~>libName cv~>cellName cv~>viewName length(cv~>instances) length(cv~>nets) length(cv~>terminals) length(cv~>shapes)))")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

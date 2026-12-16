@@ -279,3 +279,43 @@ pub fn verify_native(
         "tail_details": tail_details,
     }))
 }
+
+pub fn info_counts(ctx: &crate::context::CommandContext) -> Result<Value> {
+    let client = VirtuosoClient::from_context(ctx)?;
+    let reply = client
+        .execute_skill_unchecked(&cell_ops::info_counts_skill(), None)?
+        .ok_or_exec("cell info --counts")?;
+    parse_counts(&reply.output)
+}
+
+fn parse_counts(text: &str) -> Result<Value> {
+    let invalid = || VirtuosoError::Execution("invalid cell info count response".into());
+    let name = r#"("(?:[^"\\]|\\.)+")"#;
+    let pattern = format!(
+        r"^\(\s*{name}\s+{name}\s+{name}\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s*\)$"
+    );
+    let re = regex::Regex::new(&pattern).map_err(|_| invalid())?;
+    let parts = re.captures(text.trim()).ok_or_else(invalid)?;
+    let string = |i: usize| serde_json::from_str::<String>(&parts[i]).map_err(|_| invalid());
+    let count = |i: usize| parts[i].parse::<u64>().map_err(|_| invalid());
+    Ok(json!({"lib":string(1)?,"cell":string(2)?,"view":string(3)?,
+        "counts":{"instances":count(4)?,"nets":count(5)?,"terminals":count(6)?,"shapes":count(7)?}}))
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+    #[test]
+    fn counts_reject_bad_arity_types_and_trailing_data() {
+        for row in [
+            "nil",
+            "(a b c 1 2 3 4)",
+            r#"("a" "b" "c" 1 2 3)"#,
+            r#"("a" "b" "c" 1 2 3 -4)"#,
+            r#"("a" "b" "c" 1 2 3 4) nil"#,
+            r#"("a" "b" "c" 1 2 3 18446744073709551616)"#,
+        ] {
+            assert!(parse_counts(row).is_err(), "{row}");
+        }
+    }
+}
