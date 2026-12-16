@@ -76,6 +76,33 @@ mod tests {
         }
     }
 
+    fn text_with_newline_at_offset_from_end(offset_from_end: usize) -> String {
+        let len = 2 * BLOCK;
+        let mut bytes = vec![b'x'; len];
+        let pos = len - offset_from_end;
+        bytes[pos] = b'\n';
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn newline_on_an_exact_block_boundary_splits_the_line() {
+        for offset_from_end in [1, BLOCK - 1, BLOCK, BLOCK + 1] {
+            let text = text_with_newline_at_offset_from_end(offset_from_end);
+            let expected: Vec<_> = text.lines().collect();
+            let actual = matching(Cursor::new(&text), usize::MAX, |s| Some(s.to_owned())).unwrap();
+            assert_eq!(actual, expected, "newline {offset_from_end} bytes from end");
+        }
+    }
+
+    #[test]
+    fn trailing_newline_at_end_of_file_splits_the_line() {
+        let mut text = text_with_newline_at_offset_from_end(1);
+        text.push('\n');
+        let expected: Vec<_> = text.lines().collect();
+        let actual = matching(Cursor::new(&text), usize::MAX, |s| Some(s.to_owned())).unwrap();
+        assert_eq!(actual, expected);
+    }
+
     struct Counted<'a> {
         input: Cursor<&'a [u8]>,
         bytes: usize,
