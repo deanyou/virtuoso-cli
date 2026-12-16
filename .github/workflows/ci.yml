@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main]
 
+# Share a group only for runs of the same PR within this workflow.
+# Give non-PR runs separate groups so pending CI evidence is kept.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -31,7 +37,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       # The ratchet: comment lines per group may only go down. Delete

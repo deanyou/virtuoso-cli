@@ -86,7 +86,6 @@ pub struct WindowInfo {
     pub visible: bool,
 }
 
-/// Deserializer for `Option<u32>` that maps JSON integer 0 to `None`.
 fn deserialize_pid_option<'de, D>(deserializer: D) -> std::result::Result<Option<u32>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -150,7 +149,6 @@ fn check_coords_in_bounds(geom: &Geometry, op_x: i32, op_y: i32, op_name: &str) 
     Ok(())
 }
 
-/// Window geometry (x, y, width, height in pixels).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Geometry {
     pub x: i32,
@@ -186,7 +184,6 @@ struct GeomCacheEntry {
 
 const GEOM_CACHE_TTL_MS: u128 = 500;
 
-/// Build the filesystem cache path for a (display, window_id) pair.
 fn geom_cache_path(display: &str, window_id: &str) -> std::path::PathBuf {
     let safe_display: String = display
         .chars()
@@ -235,7 +232,6 @@ fn geom_cache_write(display: &str, window_id: &str, geom: &Geometry) {
     }
 }
 
-/// Final result of a dismiss operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DismissResult {
     pub display: String,
@@ -293,10 +289,6 @@ pub fn x11_remote_dir_with_user(user: &str, client_id: &str) -> String {
     )
 }
 
-/// Sanitize a string for use in a remote path component.
-///
-/// Allows only ascii-alphanumeric, underscore, and hyphen.
-/// All other characters are replaced with underscore.
 pub fn sanitize_for_path(s: &str) -> String {
     if s.is_empty() {
         return String::new();
@@ -437,7 +429,6 @@ pub fn ensure_helper_uploaded(
     Ok(remote_path)
 }
 
-/// Discover DISPLAY/XAUTHORITY from a running virtuoso process.
 #[allow(dead_code)]
 pub fn detect_env(runner: &dyn RemoteTransport, user: Option<&str>) -> Result<X11Env> {
     Ok(detect_envs(runner, user)?
@@ -449,10 +440,9 @@ pub fn detect_env(runner: &dyn RemoteTransport, user: Option<&str>) -> Result<X1
         }))
 }
 
-/// Discover all interactive Virtuoso DISPLAY/XAUTHORITY pairs.
 pub fn detect_envs(runner: &dyn RemoteTransport, user: Option<&str>) -> Result<Vec<X11Env>> {
     let user_filter = match user {
-        Some(u) => format!("-u {u} "),
+        Some(u) => format!("-u {} ", shell_escape(u)),
         None => "".to_string(),
     };
     let cmd = format!(
@@ -514,7 +504,6 @@ fn helper_exited_no_dialogs(out: &CommandResult, parsed_empty: bool) -> bool {
     out.exit_status == 1 && parsed_empty
 }
 
-/// Run the helper in detection-only mode (no dismiss).
 pub fn list_dialogs(
     runner: &dyn RemoteTransport,
     client_id: &str,
@@ -569,7 +558,6 @@ pub fn list_dialogs(
     Ok((primary_env, dialogs))
 }
 
-/// Run the helper in dismiss mode.
 pub fn dismiss(
     runner: &dyn RemoteTransport,
     client_id: &str,
@@ -649,7 +637,6 @@ pub fn dismiss(
     })
 }
 
-/// Parse the helper's `--list-windows` stdout into `WindowInfo`s.
 ///
 /// The helper emits only per-window properties (frame_id/window_id/title/
 /// class/pid/geometry). `display`/`xauthority` are properties of the DISPLAY
@@ -671,7 +658,6 @@ fn parse_window_list(stdout: &str, display: &str, xauthority: Option<&String>) -
         .collect()
 }
 
-/// Enumerate Virtuoso-related X11 windows. No dismiss action.
 pub fn list_windows(
     runner: &dyn RemoteTransport,
     client_id: &str,
@@ -894,7 +880,6 @@ pub fn client_geometry(
     })
 }
 
-/// Result of a single X11 action operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct X11ActionResult {
     pub status: String,
@@ -904,7 +889,6 @@ pub struct X11ActionResult {
     /// `_NET_WM_PID`.
     pub pid: u32,
     pub display: String,
-    /// Duration in milliseconds.
     pub duration_ms: u64,
     /// Sanitized details (e.g. "text_length: 5" for type, "keycode: 65" for key).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -914,16 +898,12 @@ pub struct X11ActionResult {
     pub artifact: Option<ArtifactInfo>,
 }
 
-/// Metadata describing a fetched screenshot artifact (name, size, sha256).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtifactInfo {
     /// Artifact name chosen by the caller (e.g. "baseline.png" or "0x1a2b.png").
     pub name: String,
-    /// Local path where the artifact was written (evidence dir).
     pub local_path: String,
-    /// Size in bytes.
     pub size_bytes: u64,
-    /// SHA-256 hex digest of the file contents (for evidence integrity).
     pub sha256: String,
 }
 
@@ -938,18 +918,13 @@ pub struct ActionParams {
     pub pid: u32,
     pub display: String,
     pub operation: X11Operation,
-    /// For key/type: the text or key chord
     pub text: Option<String>,
-    /// For click-rel/drag-rel: x coordinate
     pub x: Option<i32>,
-    /// For click-rel/drag-rel: y coordinate
     pub y: Option<i32>,
     /// For click-rel/drag-rel: mouse button (1=left, 2=middle, 3=right).
     /// When None, xdotool/click defaults to button 1.
     pub button: Option<u8>,
-    /// For screenshot: output directory
     pub output_dir: Option<String>,
-    /// For wait: condition to poll
     pub condition: Option<String>,
     /// Window geometry for bounds checking
     pub geometry: Option<Geometry>,
@@ -2881,6 +2856,101 @@ fn unverified_dismissal_error(val: &serde_json::Value) -> Option<String> {
     ))
 }
 
+/// Do two DISPLAY strings name the same X display?
+///
+/// `:7`, `:7.0` and `unix:7` are one display, `localhost:7` another (upstream
+/// Arcadia #241). The screen number is not part of the identity: the cookie
+/// belongs to the server.
+fn same_display(a: &str, b: &str) -> bool {
+    fn split(display: &str) -> Option<(&str, &str)> {
+        let (host, rest) = display.rsplit_once(':')?;
+        let number = rest.split('.').next().unwrap_or(rest);
+        Some((host, number))
+    }
+    let (Some((host_a, number_a)), Some((host_b, number_b))) = (split(a), split(b)) else {
+        return a == b;
+    };
+    let is_local = |host: &str| host.is_empty() || host == "unix";
+    let same_host = (is_local(host_a) && is_local(host_b)) || host_a == host_b;
+    same_host && number_a == number_b
+}
+
+/// What asking a display about a cookie told us.
+enum CookieProbe {
+    Works,
+    Rejected,
+    Unavailable,
+}
+
+/// Ask the display whether a cookie lets a client connect.
+///
+/// `xwininfo -root` is the probe the helper itself uses to enumerate windows:
+/// it succeeds only when the cookie authorizes the connection.
+fn probe_cookie(runner: &dyn RemoteTransport, display: &str, cookie: &str) -> CookieProbe {
+    let cmd = format!(
+        "env DISPLAY={} XAUTHORITY={} xwininfo -root",
+        shell_escape(display),
+        shell_escape(cookie)
+    );
+    match runner.run_command(&CommandRequest::with_exec_timeout(
+        &cmd,
+        Duration::from_secs(10),
+    )) {
+        // 126 = "found but not executable", 127 = "command not found": the
+        // probe never ran, so neither must be read as a rejected cookie.
+        Ok(out) if out.exit_status == 126 || out.exit_status == 127 => CookieProbe::Unavailable,
+        Ok(out) if out.exit_status == 0 => CookieProbe::Works,
+        Ok(_) => CookieProbe::Rejected,
+        Err(_) => CookieProbe::Unavailable,
+    }
+}
+
+/// Pick the cookie to use for an explicitly requested display.
+///
+/// With one candidate it is taken as it is. With several, the first one the
+/// display accepts wins: taking the first entry blindly can pick a cookie
+/// the display refuses. When the probe cannot run, the candidate being
+/// probed is kept — an unknown status beats a cookie the display refused.
+fn select_cookie(
+    runner: &dyn RemoteTransport,
+    display: &str,
+    detected: &[X11Env],
+) -> Option<String> {
+    let mut cookies: Vec<&str> = Vec::new();
+    for env in detected {
+        if !env
+            .display
+            .as_deref()
+            .is_some_and(|found| same_display(found, display))
+        {
+            continue;
+        }
+        if let Some(cookie) = env.xauthority.as_deref() {
+            if !cookies.contains(&cookie) {
+                cookies.push(cookie);
+            }
+        }
+    }
+    let first = cookies.first()?;
+    if cookies.len() < 2 {
+        return Some((*first).to_string());
+    }
+    for cookie in &cookies {
+        match probe_cookie(runner, display, cookie) {
+            CookieProbe::Works => return Some((*cookie).to_string()),
+            CookieProbe::Rejected => continue,
+            CookieProbe::Unavailable => {
+                eprintln!(
+                    "vcli: cannot probe display {display} for a usable cookie; using {cookie}"
+                );
+                return Some((*cookie).to_string());
+            }
+        }
+    }
+    eprintln!("vcli: no cookie on display {display} authorizes a connection");
+    None
+}
+
 /// Shared env-resolution: explicit display, else auto-detect from the running
 /// virtuoso process. Returns the resolved env and the display string.
 fn resolve_envs(
@@ -2889,10 +2959,21 @@ fn resolve_envs(
     explicit_display: Option<&str>,
 ) -> Result<Vec<X11Env>> {
     let envs = match explicit_display {
-        Some(d) => vec![X11Env {
-            display: Some(d.to_string()),
-            xauthority: None,
-        }],
+        Some(d) => {
+            // The cookie comes from a virtuoso process on the same display;
+            // without it the helper runs with no XAUTHORITY of its own.
+            let xauthority = match detect_envs(runner, user) {
+                Ok(detected) => select_cookie(runner, d, &detected),
+                Err(e) => {
+                    eprintln!("vcli: cannot look up the X11 cookie for display {d}: {e}");
+                    None
+                }
+            };
+            vec![X11Env {
+                display: Some(d.to_string()),
+                xauthority,
+            }]
+        }
         None => detect_envs(runner, user)?,
     };
     if envs.is_empty() {
@@ -4539,6 +4620,8 @@ mod tests {
         responses: std::sync::Mutex<Vec<CommandResult>>,
         /// Payloads handed out by `download_file` — the fetched artifact.
         downloads: std::sync::Mutex<Vec<Vec<u8>>>,
+        /// The process table `detect_envs` reads. Empty = no virtuoso process.
+        process_table: std::sync::Mutex<String>,
     }
 
     impl RecordingTransport {
@@ -4548,6 +4631,15 @@ mod tests {
         /// Enqueue a response for the next command(s).
         fn enqueue_response(&self, r: CommandResult) {
             self.responses.lock().unwrap().push(r);
+        }
+        /// The process table `detect_envs` reads: one virtuoso on `display`
+        /// with `cookie`, or nothing at all.
+        fn set_process_table(&self, display: &str, cookie: Option<&str>) {
+            let mut table = self.process_table.lock().unwrap();
+            *table = match cookie {
+                Some(c) => format!("__PID__=1\nDISPLAY={display}\nXAUTHORITY={c}\n"),
+                None => String::new(),
+            };
         }
         /// Enqueue the bytes the next `download_file` call hands out.
         fn enqueue_download(&self, bytes: Vec<u8>) {
@@ -4578,6 +4670,16 @@ mod tests {
         {
             self.commands.lock().unwrap().push(req.command.clone());
             self.timeouts.lock().unwrap().push(req.timeout);
+            if req.command.starts_with("pgrep ") {
+                let table = self.process_table.lock().unwrap().clone();
+                return Ok(CommandResult {
+                    exit_status: 0,
+                    stdout: table,
+                    stderr: String::new(),
+                    success: true,
+                    duration: Duration::ZERO,
+                });
+            }
             let responses = &mut self.responses.lock().unwrap();
             if responses.is_empty() {
                 return Ok(CommandResult {
@@ -4643,6 +4745,83 @@ mod tests {
             success: exit_status == 0,
             duration: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn same_display_treats_local_spellings_as_one_display() {
+        assert!(same_display(":0", "unix:0"));
+        assert!(same_display(":0", ":0.0"));
+        assert!(same_display(":7.1", ":7.0"));
+        assert!(!same_display(":0", "localhost:0"));
+        assert!(!same_display(":0", ":1"));
+    }
+
+    #[test]
+    fn select_cookie_matches_the_display_by_identity() {
+        let detected = vec![
+            X11Env {
+                display: Some("unix:0".into()),
+                xauthority: Some("/home/u/.Xauthority".into()),
+            },
+            X11Env {
+                display: Some(":1".into()),
+                xauthority: Some("/home/u/other".into()),
+            },
+        ];
+        let transport = RecordingTransport::new();
+        let cookie = select_cookie(&transport, ":0", &detected);
+        assert_eq!(cookie.as_deref(), Some("/home/u/.Xauthority"));
+    }
+
+    #[test]
+    fn select_cookie_probes_until_one_authorizes() {
+        let detected = vec![
+            X11Env {
+                display: Some(":0".into()),
+                xauthority: Some("/stale".into()),
+            },
+            X11Env {
+                display: Some(":0".into()),
+                xauthority: Some("/fresh".into()),
+            },
+        ];
+        let transport = RecordingTransport::new();
+        transport.enqueue_response(mk_result("", "cannot open display", 1));
+        transport.enqueue_response(mk_result("xwininfo: Window id", "", 0));
+        let cookie = select_cookie(&transport, ":0", &detected);
+        assert_eq!(cookie.as_deref(), Some("/fresh"));
+        let commands = transport.commands.lock().unwrap();
+        assert_eq!(commands.len(), 2);
+        assert!(commands[0].contains("XAUTHORITY=/stale"));
+        assert!(commands[1].contains("XAUTHORITY=/fresh"));
+    }
+
+    #[test]
+    fn explicit_display_resolves_the_cookie_from_the_process_table() {
+        let transport = RecordingTransport::new();
+        transport.set_process_table("unix:0", Some("/home/u/.Xauthority"));
+        let envs = resolve_envs(&transport, Some("u"), Some(":0")).expect("envs resolved");
+        assert_eq!(envs.len(), 1);
+        assert_eq!(envs[0].display.as_deref(), Some(":0"));
+        assert_eq!(envs[0].xauthority.as_deref(), Some("/home/u/.Xauthority"));
+    }
+
+    #[test]
+    fn explicit_display_without_a_cookie_still_resolves() {
+        let transport = RecordingTransport::new();
+        transport.set_process_table(":1", None);
+        let envs = resolve_envs(&transport, Some("u"), Some(":0")).expect("envs resolved");
+        assert_eq!(envs[0].display.as_deref(), Some(":0"));
+        assert_eq!(envs[0].xauthority, None);
+    }
+
+    #[test]
+    fn detect_envs_escapes_the_user_filter() {
+        let transport = RecordingTransport::new();
+        detect_envs(&transport, Some("u; touch /tmp/pwned")).expect("detect ok");
+        let commands = transport.commands.lock().unwrap();
+        assert!(!commands[0].contains("touch /tmp/pwned;"));
+        assert!(commands[0].contains("'u; touch /tmp/pwned'"));
     }
 
     /// A transport that succeeds on the first command (mousedown) but fails on
@@ -5352,6 +5531,7 @@ mod tests {
     #[test]
     fn wait_json_matches_runner_contract() {
         let transport = RecordingTransport::new();
+        transport.set_process_table(":0", None);
         transport.enqueue_response(mk_result("", "", 0));
         let mut anchor = parse_window_list(&wait_win_json("0x2e01f16", "Virtuoso"), ":0", None);
         anchor[0].pid = Some(45173);
@@ -5375,7 +5555,7 @@ mod tests {
         let expected: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/x11_wait.json")).unwrap();
         assert_eq!(serde_json::to_value(result).unwrap(), expected);
-        assert_eq!(transport.commands.lock().unwrap().len(), 2);
+        assert_eq!(transport.commands.lock().unwrap().len(), 3);
     }
 
     #[test]
@@ -6023,16 +6203,17 @@ mod tests {
         assert_eq!(geom.geometry.x, 1124);
         assert_eq!(geom.window_id, "0x1400010");
         let commands = transport.commands.lock().unwrap().clone();
-        assert_eq!(commands.len(), 1);
+        // The process table is read first, to find the cookie for the display.
+        assert_eq!(commands.len(), 2);
         assert!(
-            commands[0].contains("xwininfo -id 0x1400010"),
+            commands[1].contains("xwininfo -id 0x1400010"),
             "expected xwininfo on the target window, got: {}",
-            commands[0]
+            commands[1]
         );
         assert!(
-            commands[0].contains("DISPLAY=:0"),
+            commands[1].contains("DISPLAY=:0"),
             "expected the DISPLAY to be set, got: {}",
-            commands[0]
+            commands[1]
         );
     }
 
@@ -6079,21 +6260,22 @@ mod tests {
         capture_window(&transport, None, Some(":0"), "0x1400010", "/tmp/shot.png")
             .expect("capture_window should succeed");
         let commands = transport.commands.lock().unwrap().clone();
-        assert_eq!(commands.len(), 1);
+        // The process table is read first, to find the cookie for the display.
+        assert_eq!(commands.len(), 2);
         assert!(
-            commands[0].contains("import -window 0x1400010"),
+            commands[1].contains("import -window 0x1400010"),
             "expected a per-window import, got: {}",
-            commands[0]
+            commands[1]
         );
         assert!(
-            commands[0].contains("/tmp/shot.png"),
+            commands[1].contains("/tmp/shot.png"),
             "expected the output path, got: {}",
-            commands[0]
+            commands[1]
         );
         assert!(
-            !commands[0].contains("-window root"),
+            !commands[1].contains("-window root"),
             "the per-window capture must not target the root window, got: {}",
-            commands[0]
+            commands[1]
         );
     }
 
@@ -6149,13 +6331,7 @@ mod tests {
     #[test]
     fn capture_window_passes_the_xauthority_to_the_import() {
         let transport = RecordingTransport::new();
-        transport.enqueue_response(CommandResult {
-            exit_status: 0,
-            stdout: "DISPLAY=:1\nXAUTHORITY=/tmp/vcli-test-cookie\n".to_string(),
-            stderr: String::new(),
-            success: true,
-            duration: Duration::ZERO,
-        });
+        transport.set_process_table(":1", Some("/tmp/vcli-test-cookie"));
         capture_window(&transport, None, None, "0x1400010", "/tmp/shot.png")
             .expect("capture_window should succeed");
         let commands = transport.commands.lock().unwrap().clone();
@@ -6172,13 +6348,7 @@ mod tests {
     #[test]
     fn client_geometry_passes_the_xauthority_to_xwininfo() {
         let transport = RecordingTransport::new();
-        transport.enqueue_response(CommandResult {
-            exit_status: 0,
-            stdout: "DISPLAY=:1\nXAUTHORITY=/tmp/vcli-test-cookie\n".to_string(),
-            stderr: String::new(),
-            success: true,
-            duration: Duration::ZERO,
-        });
+        transport.set_process_table(":1", Some("/tmp/vcli-test-cookie"));
         transport.enqueue_response(CommandResult {
             exit_status: 0,
             stdout: "  Absolute upper-left X:  10\n  Absolute upper-left Y:  20\n  Width: 100\n  Height: 200\n".to_string(),

@@ -354,13 +354,7 @@ def find_dialogs(display):
 
     # Step 1: collect top-level frame IDs that look dialog-sized.
     candidates = []
-    in_children = False
-    for line in tree.splitlines():
-        if "children" in line.lower() and ":" in line:
-            in_children = True
-            continue
-        if not in_children:
-            continue
+    for line in _child_window_lines(tree):
         parts = line.strip().split()
         if not parts or not parts[0].startswith("0x"):
             continue
@@ -508,6 +502,27 @@ _QUOTED_RE = re.compile(r'"([^"]*)"')
 _PAREN_RE = re.compile(r"\(([^)]*)\)")
 
 
+# The child-count header of `xwininfo -root -children` comes in three shapes,
+# depending on how many children the root has: "N children:", "1 child:" and
+# "0 children." (a period, not a colon, when there are none). Matching on the
+# word "children" alone misses the single-child case, and matching on a colon
+# alone misses the zero-child case.
+_CHILD_COUNT_HEADER = re.compile(r"^\s*\d+\s+child(?:ren)?\s*[:.]\s*$", re.IGNORECASE)
+
+
+def _child_window_lines(tree):
+    """Return the window rows that follow the child-count header.
+
+    Returns an empty list when the header is absent, so a caller never
+    mistakes a header line or a preamble line for a window.
+    """
+    lines = tree.splitlines()
+    for index, line in enumerate(lines):
+        if _CHILD_COUNT_HEADER.match(line):
+            return [row for row in lines[index + 1:] if row.strip()]
+    return []
+
+
 def _parse_window_line(line):
     """Parse a line from `xwininfo -root -children` or `-tree`.
 
@@ -634,13 +649,7 @@ def _root_frames():
         print(json.dumps({"error": "xwininfo failed: %s" % exc}))
         return []
     frames = []
-    in_children = False
-    for line in tree.splitlines():
-        if "children" in line.lower() and ":" in line:
-            in_children = True
-            continue
-        if not in_children:
-            continue
+    for line in _child_window_lines(tree):
         frame = _parse_window_line(line)
         if not frame:
             continue

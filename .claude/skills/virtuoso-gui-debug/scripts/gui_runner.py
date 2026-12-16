@@ -248,6 +248,7 @@ def main() -> int:
     run.add_argument("--fake-outcomes", type=Path, default=None,
                      dest="fake_outcomes",
                      help="Path to JSON file with fake outcomes (only with --executor fake)")
+    run.add_argument("--batch-ciw", action="store_true", help="Submit CIW_INPUT in one guarded live call")
     run.add_argument("--no-direct", action="store_false", dest="use_direct",
                      help="Disable --direct fast path in live executor (use full server validation)")
 
@@ -263,6 +264,9 @@ def main() -> int:
         if args.command == "validate":
             return cmd_validate(args.scenario)
         elif args.command == "run":
+            if args.batch_ciw and (args.executor != "live" or not args.use_direct):
+                emit_json({"status": "error", "error": "--batch-ciw requires live direct mode"})
+                return 2
             if args.fake_outcomes is not None and args.executor != "fake":
                 emit_json({
                     "status": "error",
@@ -277,7 +281,7 @@ def main() -> int:
                 ssh_reuse=args.ssh_reuse,
                 fake_outcomes_path=args.fake_outcomes,
                 window_id=args.window_id,
-                use_direct=args.use_direct,
+                use_direct=args.use_direct, batch_ciw=args.batch_ciw,
             )
         else:
             parser.print_help()

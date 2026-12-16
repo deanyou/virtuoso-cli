@@ -371,7 +371,6 @@ def lex_shell(text):
             line += 1
             i += 1
             line_start = True
-            # consume any pending heredoc bodies
             while heredocs:
                 term, indented = heredocs.pop(0)
                 pat = re.compile(r"^[ \t]*" + re.escape(term) + r"[ \t]*$")
@@ -387,7 +386,6 @@ def lex_shell(text):
                     line += 1
             continue
         if c == "#":
-            # comment only at the start of a word
             prev = text[i - 1] if i > 0 else "\n"
             if prev in " \t\n;&|()<>=" or i == 0:
                 j = text.find("\n", i)
