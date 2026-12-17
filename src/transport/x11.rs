@@ -14,7 +14,8 @@
 use crate::config::Config;
 use crate::error::{Result, VirtuosoError};
 use crate::transport::contract::{
-    CommandRequest, CommandResult, Deadline, RemoteTransport, UploadTextRequest,
+    CommandRequest, CommandResult, Deadline, RemoteTransport, TransportError, UploadTextRequest,
+    UNTIMED_DEADLINE,
 };
 use include_dir::{include_dir, Dir};
 use serde::{Deserialize, Serialize};
@@ -304,15 +305,79 @@ pub fn sanitize_for_path(s: &str) -> String {
         .collect()
 }
 
+/// A window that appears just before the deadline must still be observed.
+const WAIT_SAMPLE_GAP: Duration = Duration::from_millis(100);
+
+/// A deadline plus the total budget it came from, so an exhausted budget reports the configured timeout.
+#[derive(Clone, Copy)]
+pub struct WaitBudget {
+    deadline: Deadline,
+    total_secs: u64,
+}
+
+impl WaitBudget {
+    fn expired_error(&self) -> VirtuosoError {
+        VirtuosoError::Timeout(self.total_secs.max(1))
+    }
+
+    fn is_expired(&self) -> bool {
+        self.deadline.is_expired()
+    }
+
+    fn remaining(&self) -> Duration {
+        self.deadline.remaining()
+    }
+}
+
+/// A wait step runs under the wait deadline, with the smaller of the remaining budget and the step's own cap as its exec timeout.
+fn budgeted_request(
+    command: &str,
+    budget: Option<WaitBudget>,
+    cap: Duration,
+) -> Result<CommandRequest> {
+    let Some(b) = budget else {
+        return Ok(CommandRequest::with_exec_timeout(command, cap));
+    };
+    let remaining = b.deadline.remaining();
+    if remaining.is_zero() {
+        return Err(b.expired_error());
+    }
+    let mut req = CommandRequest::new(command, b.deadline);
+    req.timeout = Some(remaining.min(cap));
+    Ok(req)
+}
+
+fn wait_step_request(command: &str, budget: WaitBudget) -> Result<CommandRequest> {
+    let remaining = budget.deadline.remaining();
+    if remaining.is_zero() {
+        return Err(budget.expired_error());
+    }
+    let mut req = CommandRequest::new(command, budget.deadline);
+    req.timeout = Some(remaining);
+    Ok(req)
+}
+
+fn map_transport_timeout(err: TransportError, budget: Option<WaitBudget>) -> VirtuosoError {
+    match (&err, budget) {
+        (
+            TransportError::ExecutionTimeout { .. } | TransportError::QueueTimeout { .. },
+            Some(b),
+        ) => b.expired_error(),
+        _ => err.into(),
+    }
+}
+
 /// Resolve the effective username via `id -un` on the remote host.
 ///
 /// This is called when no explicit user is configured, to ensure the X11
 /// scratch directory is isolated per real user rather than per-process.
-pub fn resolve_effective_user(runner: &dyn RemoteTransport) -> Result<String> {
-    let out = runner.run_command(&CommandRequest::with_exec_timeout(
-        "id -un",
-        Duration::from_secs(5),
-    ))?;
+pub fn resolve_effective_user(
+    runner: &dyn RemoteTransport,
+    budget: Option<WaitBudget>,
+) -> Result<String> {
+    let out = runner
+        .run_command(&budgeted_request("id -un", budget, Duration::from_secs(5))?)
+        .map_err(|e| map_transport_timeout(e, budget))?;
     if !out.success {
         return Err(VirtuosoError::Execution(format!(
             "`id -un` failed with exit {}: {}",
@@ -397,13 +462,14 @@ pub fn ensure_helper_uploaded(
     runner: &dyn RemoteTransport,
     explicit_user: Option<&str>,
     client_id: &str,
+    budget: Option<WaitBudget>,
 ) -> Result<String> {
     let source = read_helper_source()?;
     let digest = hash_helper(&source);
 
     let effective_user = match explicit_user {
         Some(u) if !u.is_empty() => sanitize_for_path(u),
-        _ => resolve_effective_user(runner)?,
+        _ => resolve_effective_user(runner, budget)?,
     };
     if effective_user.is_empty() {
         return Err(VirtuosoError::Config(
@@ -415,7 +481,9 @@ pub fn ensure_helper_uploaded(
     let remote_path = format!("{remote_dir}/x11_dismiss_dialog_{digest}.py");
 
     let install_cmd = format!("install -d -m 700 {}", shell_escape(&remote_dir));
-    let result = runner.run_command(&CommandRequest::untimed(&install_cmd))?;
+    let result = runner
+        .run_command(&budgeted_request(&install_cmd, budget, UNTIMED_DEADLINE)?)
+        .map_err(|e| map_transport_timeout(e, budget))?;
     if !result.success {
         return Err(VirtuosoError::Execution(format!(
             "failed to create X11 scratch dir '{}': exit {} — {}",
@@ -425,13 +493,17 @@ pub fn ensure_helper_uploaded(
         )));
     }
 
-    runner.upload_text(&UploadTextRequest::untimed(&source, &remote_path))?;
+    let mut upload = UploadTextRequest::untimed(&source, &remote_path);
+    if let Some(b) = budget {
+        upload.deadline = b.deadline;
+    }
+    runner.upload_text(&upload)?;
     Ok(remote_path)
 }
 
 #[allow(dead_code)]
 pub fn detect_env(runner: &dyn RemoteTransport, user: Option<&str>) -> Result<X11Env> {
-    Ok(detect_envs(runner, user)?
+    Ok(detect_envs(runner, user, None)?
         .into_iter()
         .next()
         .unwrap_or(X11Env {
@@ -440,7 +512,11 @@ pub fn detect_env(runner: &dyn RemoteTransport, user: Option<&str>) -> Result<X1
         }))
 }
 
-pub fn detect_envs(runner: &dyn RemoteTransport, user: Option<&str>) -> Result<Vec<X11Env>> {
+pub fn detect_envs(
+    runner: &dyn RemoteTransport,
+    user: Option<&str>,
+    budget: Option<WaitBudget>,
+) -> Result<Vec<X11Env>> {
     let user_filter = match user {
         Some(u) => format!("-u {} ", shell_escape(u)),
         None => "".to_string(),
@@ -448,10 +524,9 @@ pub fn detect_envs(runner: &dyn RemoteTransport, user: Option<&str>) -> Result<V
     let cmd = format!(
         "pgrep {user_filter}-x virtuoso | while read pid; do if tr '\\0' ' ' </proc/$pid/cmdline 2>/dev/null | grep -q -- '-nograph'; then continue; fi; printf '__PID__=%s\\n' \"$pid\"; tr '\\0' '\\n' </proc/$pid/environ 2>/dev/null | grep -E '^(DISPLAY|XAUTHORITY)='; done"
     );
-    let out = runner.run_command(&CommandRequest::with_exec_timeout(
-        &cmd,
-        Duration::from_secs(10),
-    ))?;
+    let out = runner
+        .run_command(&budgeted_request(&cmd, budget, Duration::from_secs(10))?)
+        .map_err(|e| map_transport_timeout(e, budget))?;
     let mut envs = Vec::new();
     let mut current = X11Env {
         display: None,
@@ -510,8 +585,8 @@ pub fn list_dialogs(
     user: Option<&str>,
     explicit_display: Option<&str>,
 ) -> Result<(X11Env, Vec<DialogInfo>)> {
-    let helper = ensure_helper_uploaded(runner, user, client_id)?;
-    let envs = resolve_envs(runner, user, explicit_display)?;
+    let helper = ensure_helper_uploaded(runner, user, client_id, None)?;
+    let envs = resolve_envs(runner, user, explicit_display, None)?;
     let primary_env = envs[0].clone();
     let mut dialogs = Vec::new();
     for env in &envs {
@@ -567,12 +642,12 @@ pub fn dismiss(
     dry_run: bool,
     window_id: Option<&str>,
 ) -> Result<DismissResult> {
-    let helper = ensure_helper_uploaded(runner, user, client_id)?;
+    let helper = ensure_helper_uploaded(runner, user, client_id, None)?;
     let mut found = Vec::new();
     let mut dismissed = Vec::new();
     let mut errors = Vec::new();
     let mut logs = Vec::new();
-    let envs = resolve_envs(runner, user, explicit_display)?;
+    let envs = resolve_envs(runner, user, explicit_display, None)?;
     for env in &envs {
         let display = env.display.as_deref().unwrap_or("");
         let cmd = build_helper_cmd(
@@ -664,8 +739,8 @@ pub fn list_windows(
     user: Option<&str>,
     explicit_display: Option<&str>,
 ) -> Result<(X11Env, Vec<WindowInfo>)> {
-    let helper = ensure_helper_uploaded(runner, user, client_id)?;
-    let envs = resolve_envs(runner, user, explicit_display)?;
+    let helper = ensure_helper_uploaded(runner, user, client_id, None)?;
+    let envs = resolve_envs(runner, user, explicit_display, None)?;
     let primary_env = envs[0].clone();
     let mut windows = Vec::new();
     let mut helper_errors = Vec::new();
@@ -742,7 +817,7 @@ pub fn capture_window(
             "output path is required and cannot be empty".into(),
         ));
     }
-    let envs = resolve_envs(runner, user, explicit_display)?;
+    let envs = resolve_envs(runner, user, explicit_display, None)?;
     let env = &envs[0];
     let display = env.display.as_deref().unwrap_or("");
     if display.is_empty() {
@@ -850,7 +925,7 @@ pub fn client_geometry(
             "window_id is required and cannot be empty".into(),
         ));
     }
-    let envs = resolve_envs(runner, user, explicit_display)?;
+    let envs = resolve_envs(runner, user, explicit_display, None)?;
     let env = &envs[0];
     let display = env.display.as_deref().unwrap_or("");
     if display.is_empty() {
@@ -1231,11 +1306,11 @@ pub fn dismiss_window(
             "window_id is required for --dismiss-window".into(),
         ));
     }
-    let helper = ensure_helper_uploaded(runner, user, client_id)?;
+    let helper = ensure_helper_uploaded(runner, user, client_id, None)?;
     let mut dismissed: Vec<DialogInfo> = Vec::new();
     let mut errors = Vec::new();
     let mut logs = Vec::new();
-    let envs = resolve_envs(runner, user, explicit_display)?;
+    let envs = resolve_envs(runner, user, explicit_display, None)?;
     for env in &envs {
         let display = env.display.as_deref().unwrap_or("");
         let cmd = build_helper_cmd_dismiss_window(
@@ -1520,18 +1595,21 @@ fn action_x11_cached(
         });
     }
 
-    let wait_deadline = if *operation == X11Operation::Wait {
+    let wait_budget = if *operation == X11Operation::Wait {
         let end = start
             .checked_add(Duration::from_secs(*timeout_secs))
             .ok_or_else(|| VirtuosoError::Config("wait timeout too large".into()))?;
-        Some(Deadline(end))
+        Some(WaitBudget {
+            deadline: Deadline(end),
+            total_secs: *timeout_secs,
+        })
     } else {
         None
     };
     let (helper, env, windows, display_prefix) = if let Some(ctx) = cached {
         // A batch's initial snapshot predates the actions that may open/close a dialog.
-        let windows = if let Some(deadline) = wait_deadline {
-            wait_snapshot(runner, &ctx.helper, &ctx.env, deadline)?
+        let windows = if let Some(budget) = wait_budget {
+            wait_initial_snapshot(runner, &ctx.helper, &ctx.env, budget)?
         } else {
             ctx.windows.clone()
         };
@@ -1542,8 +1620,8 @@ fn action_x11_cached(
             ctx.display_prefix.clone(),
         )
     } else {
-        let helper = ensure_helper_uploaded(runner, user, client_id)?;
-        let envs = resolve_envs(runner, user, Some(display))?;
+        let helper = ensure_helper_uploaded(runner, user, client_id, wait_budget)?;
+        let envs = resolve_envs(runner, user, Some(display), wait_budget)?;
 
         let env = envs
             .iter()
@@ -1551,8 +1629,8 @@ fn action_x11_cached(
             .ok_or_else(|| VirtuosoError::Config(format!("DISPLAY '{display}' not found")))?
             .clone();
 
-        let windows = if let Some(deadline) = wait_deadline {
-            wait_snapshot(runner, &helper, &env, deadline)?
+        let windows = if let Some(budget) = wait_budget {
+            wait_initial_snapshot(runner, &helper, &env, budget)?
         } else {
             let cmd = build_helper_cmd_list_windows(&helper, display, env.xauthority.as_deref());
             let out = runner.run_command(&CommandRequest::with_exec_timeout(
@@ -1578,7 +1656,7 @@ fn action_x11_cached(
             })
             .collect();
         match matched.len() {
-            0 if wait_deadline.is_some() => {
+            0 if wait_budget.is_some() => {
                 // A title-only fallback cannot prove the anchor belongs to the requested PID.
                 return Err(VirtuosoError::NotFound(format!(
                     "wait anchor '{wid}' not found for PID={pid_desc} DISPLAY={display}"
@@ -1733,7 +1811,7 @@ fn action_x11_cached(
                 return Err(e);
             }
         }
-    } else if let Some(deadline) = wait_deadline {
+    } else if let Some(budget) = wait_budget {
         let pattern = text.filter(|s| !s.is_empty()).ok_or_else(|| {
             VirtuosoError::Config("wait operation requires --text window-title pattern".into())
         })?;
@@ -1743,7 +1821,7 @@ fn action_x11_cached(
             &env,
             pattern,
             resolved.pid,
-            deadline,
+            budget,
             &windows,
         )?;
         (Vec::new(), None)
@@ -2208,8 +2286,8 @@ pub fn action_x11_batch(
             if contexts.contains_key(display) {
                 continue;
             }
-            let helper = ensure_helper_uploaded(runner, user, client_id)?;
-            let envs = resolve_envs(runner, user, Some(display))?;
+            let helper = ensure_helper_uploaded(runner, user, client_id, None)?;
+            let envs = resolve_envs(runner, user, Some(display), None)?;
             let env = envs
                 .iter()
                 .find(|e| e.display.as_deref() == Some(display))
@@ -2886,23 +2964,35 @@ enum CookieProbe {
 ///
 /// `xwininfo -root` is the probe the helper itself uses to enumerate windows:
 /// it succeeds only when the cookie authorizes the connection.
-fn probe_cookie(runner: &dyn RemoteTransport, display: &str, cookie: &str) -> CookieProbe {
+fn probe_cookie(
+    runner: &dyn RemoteTransport,
+    display: &str,
+    cookie: &str,
+    budget: Option<WaitBudget>,
+) -> Result<CookieProbe> {
     let cmd = format!(
         "env DISPLAY={} XAUTHORITY={} xwininfo -root",
         shell_escape(display),
         shell_escape(cookie)
     );
-    match runner.run_command(&CommandRequest::with_exec_timeout(
-        &cmd,
-        Duration::from_secs(10),
-    )) {
+    let req = budgeted_request(&cmd, budget, Duration::from_secs(10))?;
+    let out = match runner.run_command(&req) {
+        Ok(out) => out,
+        Err(TransportError::ExecutionTimeout { .. } | TransportError::QueueTimeout { .. }) => {
+            return Err(match budget {
+                Some(b) => b.expired_error(),
+                None => VirtuosoError::Timeout(0),
+            });
+        }
+        Err(_) => return Ok(CookieProbe::Unavailable),
+    };
+    Ok(match out.exit_status {
         // 126 = "found but not executable", 127 = "command not found": the
         // probe never ran, so neither must be read as a rejected cookie.
-        Ok(out) if out.exit_status == 126 || out.exit_status == 127 => CookieProbe::Unavailable,
-        Ok(out) if out.exit_status == 0 => CookieProbe::Works,
-        Ok(_) => CookieProbe::Rejected,
-        Err(_) => CookieProbe::Unavailable,
-    }
+        126 | 127 => CookieProbe::Unavailable,
+        0 => CookieProbe::Works,
+        _ => CookieProbe::Rejected,
+    })
 }
 
 /// Pick the cookie to use for an explicitly requested display.
@@ -2915,7 +3005,8 @@ fn select_cookie(
     runner: &dyn RemoteTransport,
     display: &str,
     detected: &[X11Env],
-) -> Option<String> {
+    budget: Option<WaitBudget>,
+) -> Result<Option<String>> {
     let mut cookies: Vec<&str> = Vec::new();
     for env in detected {
         if !env
@@ -2931,24 +3022,26 @@ fn select_cookie(
             }
         }
     }
-    let first = cookies.first()?;
+    let Some(first) = cookies.first() else {
+        return Ok(None);
+    };
     if cookies.len() < 2 {
-        return Some((*first).to_string());
+        return Ok(Some((*first).to_string()));
     }
     for cookie in &cookies {
-        match probe_cookie(runner, display, cookie) {
-            CookieProbe::Works => return Some((*cookie).to_string()),
+        match probe_cookie(runner, display, cookie, budget)? {
+            CookieProbe::Works => return Ok(Some((*cookie).to_string())),
             CookieProbe::Rejected => continue,
             CookieProbe::Unavailable => {
                 eprintln!(
                     "vcli: cannot probe display {display} for a usable cookie; using {cookie}"
                 );
-                return Some((*cookie).to_string());
+                return Ok(Some((*cookie).to_string()));
             }
         }
     }
     eprintln!("vcli: no cookie on display {display} authorizes a connection");
-    None
+    Ok(None)
 }
 
 /// Shared env-resolution: explicit display, else auto-detect from the running
@@ -2957,13 +3050,15 @@ fn resolve_envs(
     runner: &dyn RemoteTransport,
     user: Option<&str>,
     explicit_display: Option<&str>,
+    budget: Option<WaitBudget>,
 ) -> Result<Vec<X11Env>> {
     let envs = match explicit_display {
         Some(d) => {
             // The cookie comes from a virtuoso process on the same display;
             // without it the helper runs with no XAUTHORITY of its own.
-            let xauthority = match detect_envs(runner, user) {
-                Ok(detected) => select_cookie(runner, d, &detected),
+            let xauthority = match detect_envs(runner, user, budget) {
+                Ok(detected) => select_cookie(runner, d, &detected, budget)?,
+                Err(e @ VirtuosoError::Timeout(_)) => return Err(e),
                 Err(e) => {
                     eprintln!("vcli: cannot look up the X11 cookie for display {d}: {e}");
                     None
@@ -2974,7 +3069,7 @@ fn resolve_envs(
                 xauthority,
             }]
         }
-        None => detect_envs(runner, user)?,
+        None => detect_envs(runner, user, budget)?,
     };
     if envs.is_empty() {
         return Err(VirtuosoError::Config(
@@ -3038,16 +3133,13 @@ fn wait_snapshot(
     runner: &dyn RemoteTransport,
     helper: &str,
     env: &X11Env,
-    deadline: Deadline,
+    budget: WaitBudget,
 ) -> Result<Vec<WindowInfo>> {
     let display = env.display.as_deref().unwrap_or_default();
     let cmd = build_helper_cmd_list_windows(helper, display, env.xauthority.as_deref());
-    let mut req = CommandRequest::new(cmd, deadline);
-    if deadline.is_expired() {
-        return Err(VirtuosoError::Timeout(0));
-    }
-    req.timeout = Some(Duration::from_secs(deadline.remaining_secs()));
-    let out = runner.run_command(&req)?;
+    let out = runner
+        .run_command(&wait_step_request(&cmd, budget)?)
+        .map_err(|e| map_transport_timeout(e, Some(budget)))?;
     if !out.success && !helper_exited_no_dialogs(&out, out.stdout.trim().is_empty()) {
         return Err(VirtuosoError::Execution("X11 wait probe failed".into()));
     }
@@ -3058,13 +3150,35 @@ fn wait_snapshot(
     ))
 }
 
+fn wait_initial_snapshot(
+    runner: &dyn RemoteTransport,
+    helper: &str,
+    env: &X11Env,
+    budget: WaitBudget,
+) -> Result<Vec<WindowInfo>> {
+    let mut delay = Duration::from_millis(50);
+    loop {
+        match wait_snapshot(runner, helper, env, budget) {
+            Ok(windows) => return Ok(windows),
+            Err(e @ VirtuosoError::Timeout(_)) => {
+                if budget.is_expired() {
+                    return Err(e);
+                }
+                std::thread::sleep(budget.remaining().min(delay));
+                delay = (delay * 2).min(Duration::from_millis(500));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn wait_for_window_pattern(
     runner: &dyn RemoteTransport,
     helper: &str,
     env: &X11Env,
     pattern: &str,
     pid: Option<u32>,
-    deadline: Deadline,
+    budget: WaitBudget,
     initial: &[WindowInfo],
 ) -> Result<bool> {
     let matches = |windows: &[WindowInfo]| {
@@ -3076,23 +3190,29 @@ fn wait_for_window_pattern(
         })
     };
     if matches(initial) {
-        return Ok(!deadline.is_expired());
+        return Ok(!budget.deadline.is_expired());
     }
     let mut delay = Duration::from_millis(50);
-    while !deadline.is_expired() {
-        std::thread::sleep(deadline.remaining().min(delay));
-        if deadline.is_expired() {
+    while !budget.deadline.is_expired() {
+        std::thread::sleep(budget.deadline.remaining().min(delay));
+        if budget.deadline.is_expired() {
             break;
         }
-        let fresh = match wait_snapshot(runner, helper, env, deadline) {
-            Ok(fresh) => fresh,
-            Err(VirtuosoError::Timeout(_)) => break,
+        match wait_snapshot(runner, helper, env, budget) {
+            Ok(fresh) => {
+                if matches(&fresh) {
+                    return Ok(!budget.deadline.is_expired());
+                }
+                delay = (delay * 2).min(WAIT_SAMPLE_GAP);
+            }
+            Err(VirtuosoError::Timeout(_)) => {
+                if budget.deadline.is_expired() {
+                    break;
+                }
+                delay = (delay * 2).min(WAIT_SAMPLE_GAP);
+            }
             Err(e) => return Err(e),
-        };
-        if matches(&fresh) {
-            return Ok(!deadline.is_expired());
         }
-        delay = (delay * 2).min(Duration::from_millis(500));
     }
     Ok(false)
 }
@@ -3428,10 +3548,11 @@ impl RemoteTransport for LocalTransport {
             if elapsed >= req.deadline.0.saturating_duration_since(start) {
                 let _ = child.kill();
                 let _ = child.wait();
+                let timed_out = start.elapsed();
                 return Err(
                     crate::transport::contract::TransportError::ExecutionTimeout {
                         request: req.id.clone(),
-                        after_secs: start.elapsed().as_secs(),
+                        after_secs: timed_out.as_secs() + u64::from(timed_out.subsec_nanos() > 0),
                         remote_terminated: false,
                     },
                 );
@@ -3445,10 +3566,11 @@ impl RemoteTransport for LocalTransport {
             if wait_for.is_zero() {
                 let _ = child.kill();
                 let _ = child.wait();
+                let timed_out = start.elapsed();
                 return Err(
                     crate::transport::contract::TransportError::ExecutionTimeout {
                         request: req.id.clone(),
-                        after_secs: start.elapsed().as_secs(),
+                        after_secs: timed_out.as_secs() + u64::from(timed_out.subsec_nanos() > 0),
                         remote_terminated: false,
                     },
                 );
@@ -3523,7 +3645,15 @@ impl RemoteTransport for LocalTransport {
 
 #[cfg(test)]
 mod tests {
+
+    fn wait_budget(timeout: Duration) -> WaitBudget {
+        WaitBudget {
+            deadline: Deadline::from_now(timeout),
+            total_secs: timeout.as_secs().max(1),
+        }
+    }
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn scroll_operation_roundtrips_str() {
@@ -4618,6 +4748,8 @@ mod tests {
         commands: std::sync::Mutex<Vec<String>>,
         timeouts: std::sync::Mutex<Vec<Option<Duration>>>,
         responses: std::sync::Mutex<Vec<CommandResult>>,
+        timeout_errors: std::sync::Mutex<std::collections::VecDeque<u64>>,
+        sticky_timeout: std::sync::atomic::AtomicBool,
         /// Payloads handed out by `download_file` — the fetched artifact.
         downloads: std::sync::Mutex<Vec<Vec<u8>>>,
         /// The process table `detect_envs` reads. Empty = no virtuoso process.
@@ -4631,6 +4763,13 @@ mod tests {
         /// Enqueue a response for the next command(s).
         fn enqueue_response(&self, r: CommandResult) {
             self.responses.lock().unwrap().push(r);
+        }
+        fn enqueue_timeout_error(&self, after_secs: u64) {
+            self.timeout_errors.lock().unwrap().push_back(after_secs);
+        }
+        fn set_sticky_timeout(&self) {
+            self.sticky_timeout
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         /// The process table `detect_envs` reads: one virtuoso on `display`
         /// with `cookie`, or nothing at all.
@@ -4679,6 +4818,27 @@ mod tests {
                     success: true,
                     duration: Duration::ZERO,
                 });
+            }
+            if self
+                .sticky_timeout
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(
+                    crate::transport::contract::TransportError::ExecutionTimeout {
+                        request: req.id.clone(),
+                        after_secs: 0,
+                        remote_terminated: true,
+                    },
+                );
+            }
+            if let Some(after_secs) = self.timeout_errors.lock().unwrap().pop_front() {
+                return Err(
+                    crate::transport::contract::TransportError::ExecutionTimeout {
+                        request: req.id.clone(),
+                        after_secs,
+                        remote_terminated: true,
+                    },
+                );
             }
             let responses = &mut self.responses.lock().unwrap();
             if responses.is_empty() {
@@ -4769,7 +4929,7 @@ mod tests {
             },
         ];
         let transport = RecordingTransport::new();
-        let cookie = select_cookie(&transport, ":0", &detected);
+        let cookie = select_cookie(&transport, ":0", &detected, None).unwrap();
         assert_eq!(cookie.as_deref(), Some("/home/u/.Xauthority"));
     }
 
@@ -4788,7 +4948,7 @@ mod tests {
         let transport = RecordingTransport::new();
         transport.enqueue_response(mk_result("", "cannot open display", 1));
         transport.enqueue_response(mk_result("xwininfo: Window id", "", 0));
-        let cookie = select_cookie(&transport, ":0", &detected);
+        let cookie = select_cookie(&transport, ":0", &detected, None).unwrap();
         assert_eq!(cookie.as_deref(), Some("/fresh"));
         let commands = transport.commands.lock().unwrap();
         assert_eq!(commands.len(), 2);
@@ -4800,7 +4960,7 @@ mod tests {
     fn explicit_display_resolves_the_cookie_from_the_process_table() {
         let transport = RecordingTransport::new();
         transport.set_process_table("unix:0", Some("/home/u/.Xauthority"));
-        let envs = resolve_envs(&transport, Some("u"), Some(":0")).expect("envs resolved");
+        let envs = resolve_envs(&transport, Some("u"), Some(":0"), None).expect("envs resolved");
         assert_eq!(envs.len(), 1);
         assert_eq!(envs[0].display.as_deref(), Some(":0"));
         assert_eq!(envs[0].xauthority.as_deref(), Some("/home/u/.Xauthority"));
@@ -4810,7 +4970,7 @@ mod tests {
     fn explicit_display_without_a_cookie_still_resolves() {
         let transport = RecordingTransport::new();
         transport.set_process_table(":1", None);
-        let envs = resolve_envs(&transport, Some("u"), Some(":0")).expect("envs resolved");
+        let envs = resolve_envs(&transport, Some("u"), Some(":0"), None).expect("envs resolved");
         assert_eq!(envs[0].display.as_deref(), Some(":0"));
         assert_eq!(envs[0].xauthority, None);
     }
@@ -4818,7 +4978,7 @@ mod tests {
     #[test]
     fn detect_envs_escapes_the_user_filter() {
         let transport = RecordingTransport::new();
-        detect_envs(&transport, Some("u; touch /tmp/pwned")).expect("detect ok");
+        detect_envs(&transport, Some("u; touch /tmp/pwned"), None).expect("detect ok");
         let commands = transport.commands.lock().unwrap();
         assert!(!commands[0].contains("touch /tmp/pwned;"));
         assert!(commands[0].contains("'u; touch /tmp/pwned'"));
@@ -4979,7 +5139,7 @@ mod tests {
         let transport = RecordingTransport::new();
         transport.enqueue_response(mk_result("testuser\n", "", 0));
 
-        let user = resolve_effective_user(&transport).expect("expected Ok");
+        let user = resolve_effective_user(&transport, None).expect("expected Ok");
         assert_eq!(user, "testuser");
 
         let cmds = transport.commands.lock().unwrap();
@@ -4994,7 +5154,7 @@ mod tests {
         let transport = RecordingTransport::new();
         transport.enqueue_response(mk_result("", "", 0));
 
-        let err = resolve_effective_user(&transport).expect_err("expected error");
+        let err = resolve_effective_user(&transport, None).expect_err("expected error");
         assert!(err.to_string().contains("empty username"));
     }
 
@@ -5003,7 +5163,7 @@ mod tests {
         let transport = RecordingTransport::new();
         transport.enqueue_response(mk_result("", "no such user", 1));
 
-        let err = resolve_effective_user(&transport).expect_err("expected error");
+        let err = resolve_effective_user(&transport, None).expect_err("expected error");
         assert!(err.to_string().contains("`id -un` failed"));
     }
 
@@ -5012,7 +5172,7 @@ mod tests {
         let transport = RecordingTransport::new();
         transport.enqueue_response(mk_result("user\nextra\n", "", 0));
 
-        let err = resolve_effective_user(&transport).expect_err("expected error");
+        let err = resolve_effective_user(&transport, None).expect_err("expected error");
         assert!(err.to_string().contains("multi-line"));
     }
 
@@ -5020,7 +5180,7 @@ mod tests {
     fn ensure_helper_uploaded_with_explicit_user_skips_id_un() {
         let transport = RecordingTransport::new();
 
-        let result = ensure_helper_uploaded(&transport, Some("alice"), "client1");
+        let result = ensure_helper_uploaded(&transport, Some("alice"), "client1", None);
         assert!(result.is_ok(), "expected Ok, got {result:?}");
 
         let cmds = transport.commands.lock().unwrap();
@@ -5039,7 +5199,7 @@ mod tests {
         let transport = RecordingTransport::new();
         transport.enqueue_response(mk_result("bob\n", "", 0));
 
-        let result = ensure_helper_uploaded(&transport, None, "client1");
+        let result = ensure_helper_uploaded(&transport, None, "client1", None);
         assert!(result.is_ok(), "expected Ok, got {result:?}");
 
         let cmds = transport.commands.lock().unwrap();
@@ -5067,8 +5227,8 @@ mod tests {
         let transport = RecordingTransport::new();
         transport.enqueue_response(mk_result("", "", 0)); // empty from id -un
 
-        let err =
-            ensure_helper_uploaded(&transport, Some(""), "client1").expect_err("expected error");
+        let err = ensure_helper_uploaded(&transport, Some(""), "client1", None)
+            .expect_err("expected error");
         assert!(err.to_string().contains("empty username"));
     }
 
@@ -5581,7 +5741,7 @@ mod tests {
             &env,
             "Save As",
             Some(123),
-            Deadline::from_now(Duration::from_secs(5)),
+            wait_budget(Duration::from_secs(5)),
             &hidden,
         )
         .unwrap();
@@ -5602,28 +5762,410 @@ mod tests {
             &env,
             "NoSuchWindow",
             Some(123),
-            Deadline::from_now(Duration::from_millis(300)),
+            wait_budget(Duration::from_millis(300)),
             &[],
         )
         .unwrap();
         assert!(!matched);
         for timeout in transport.timeouts.lock().unwrap().iter() {
-            assert!(timeout.is_none_or(|d| d >= Duration::from_secs(1)));
+            assert!(timeout.is_some_and(|d| d > Duration::ZERO && d <= Duration::from_millis(300)));
         }
     }
 
     #[test]
-    fn wait_probe_budget_never_truncates_to_zero_seconds() {
+    fn wait_probe_uses_remaining_budget_without_whole_second_floor() {
         let transport = RecordingTransport::new();
         let env = X11Env {
             display: Some(":0".into()),
             xauthority: None,
         };
-        let deadline = Deadline::from_now(Duration::from_millis(700));
+        let deadline = wait_budget(Duration::from_millis(700));
         let _ = wait_snapshot(&transport, "/tmp/helper.py", &env, deadline).unwrap();
-        assert_eq!(
-            transport.timeouts.lock().unwrap()[0],
-            Some(Duration::from_secs(1))
+        let timeout = transport.timeouts.lock().unwrap()[0].expect("probe timeout set");
+        assert!(
+            timeout > Duration::from_millis(500) && timeout <= Duration::from_millis(700),
+            "probe timeout should be remaining budget, got {timeout:?}"
+        );
+    }
+
+    #[test]
+    fn wait_retries_probe_timeout_while_budget_remains() {
+        let transport = RecordingTransport::new();
+        let env = X11Env {
+            display: Some(":0".into()),
+            xauthority: None,
+        };
+        transport.enqueue_timeout_error(0);
+        let mut anchor = parse_window_list(&wait_win_json("0x2e01f16", "Target"), ":0", None);
+        anchor[0].pid = Some(123);
+        let line = serde_json::to_string(&anchor[0]).unwrap();
+        transport.enqueue_response(mk_result(&line, "", 0));
+        let matched = wait_for_window_pattern(
+            &transport,
+            "/tmp/helper.py",
+            &env,
+            "Target",
+            Some(123),
+            wait_budget(Duration::from_secs(2)),
+            &[],
+        )
+        .unwrap();
+        assert!(matched);
+        assert_eq!(transport.commands.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn wait_initial_snapshot_retries_early_timeout_while_budget_remains() {
+        let transport = RecordingTransport::new();
+        let env = X11Env {
+            display: Some(":0".into()),
+            xauthority: None,
+        };
+        transport.enqueue_timeout_error(0);
+        transport.enqueue_response(mk_result("", "", 0));
+        let windows = wait_initial_snapshot(
+            &transport,
+            "/tmp/helper.py",
+            &env,
+            wait_budget(Duration::from_secs(1)),
+        )
+        .unwrap();
+        assert!(windows.is_empty());
+        assert_eq!(transport.commands.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn wait_initial_snapshot_never_succeeding_keeps_timeout_error() {
+        let transport = RecordingTransport::new();
+        transport.set_sticky_timeout();
+        let env = X11Env {
+            display: Some(":0".into()),
+            xauthority: None,
+        };
+        let err = wait_initial_snapshot(
+            &transport,
+            "/tmp/helper.py",
+            &env,
+            wait_budget(Duration::from_millis(200)),
+        )
+        .expect_err("an initial scan that never succeeds must stay a timeout error");
+        assert!(matches!(err, VirtuosoError::Timeout(_)), "err={err:?}");
+        assert!(!transport.commands.lock().unwrap().is_empty());
+    }
+
+    /// A transport whose helper preparation is slow, so the first window scan never finishes.
+    struct SlowPrepTransport {
+        commands: std::sync::Mutex<Vec<String>>,
+        requests: std::sync::Mutex<Vec<(Option<Duration>, Instant)>>,
+        prep_delay: Duration,
+        budget: Duration,
+        upload_deadline: std::sync::Mutex<Option<Instant>>,
+    }
+
+    impl SlowPrepTransport {
+        fn new(prep_delay: Duration, budget: Duration) -> Self {
+            Self {
+                commands: std::sync::Mutex::new(Vec::new()),
+                requests: std::sync::Mutex::new(Vec::new()),
+                prep_delay,
+                budget,
+                upload_deadline: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    impl RemoteTransport for SlowPrepTransport {
+        fn test_connection(
+            &self,
+            _deadline: Deadline,
+        ) -> std::result::Result<bool, crate::transport::contract::TransportError> {
+            Ok(true)
+        }
+
+        fn run_command(
+            &self,
+            req: &CommandRequest,
+        ) -> std::result::Result<CommandResult, crate::transport::contract::TransportError>
+        {
+            self.commands.lock().unwrap().push(req.command.clone());
+            self.requests
+                .lock()
+                .unwrap()
+                .push((req.timeout, req.deadline.0));
+            if req.command.contains("install -d") {
+                std::thread::sleep(self.prep_delay);
+                return Ok(CommandResult {
+                    exit_status: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    success: true,
+                    duration: Duration::ZERO,
+                });
+            }
+            if req.command.contains("--list-windows") {
+                std::thread::sleep(req.timeout.unwrap_or(self.budget));
+                return Err(
+                    crate::transport::contract::TransportError::ExecutionTimeout {
+                        request: req.id.clone(),
+                        after_secs: 0,
+                        remote_terminated: true,
+                    },
+                );
+            }
+            Ok(CommandResult {
+                exit_status: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                success: true,
+                duration: Duration::ZERO,
+            })
+        }
+
+        fn upload_text(
+            &self,
+            req: &UploadTextRequest,
+        ) -> std::result::Result<(), crate::transport::contract::TransportError> {
+            *self.upload_deadline.lock().unwrap() = Some(req.deadline.0);
+            Ok(())
+        }
+
+        fn upload_file(
+            &self,
+            _req: &crate::transport::contract::UploadFileRequest,
+        ) -> std::result::Result<(), crate::transport::contract::TransportError> {
+            Ok(())
+        }
+
+        fn download_file(
+            &self,
+            _req: &crate::transport::contract::DownloadFileRequest,
+        ) -> std::result::Result<(), crate::transport::contract::TransportError> {
+            Ok(())
+        }
+
+        fn download_dir(
+            &self,
+            _req: &crate::transport::contract::DownloadDirRequest,
+        ) -> std::result::Result<(), crate::transport::contract::TransportError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn wait_with_a_slow_preparation_reports_a_timeout_not_a_no_match() {
+        let budget = Duration::from_millis(1000);
+        let transport = SlowPrepTransport::new(Duration::from_millis(700), budget);
+        let started = Instant::now();
+        let inputs = ActionX11Inputs {
+            window_id: "",
+            pid: None,
+            display: ":0",
+            operation: X11Operation::Wait,
+            x: None,
+            y: None,
+            button: None,
+            text: Some("Target"),
+            output_dir: None,
+            timeout_secs: 1,
+            direct: false,
+        };
+        let err = action_x11(&transport, "client1", Some("user1"), &inputs)
+            .expect_err("a preparation stage that overruns the budget must not report a match");
+        match err {
+            VirtuosoError::Timeout(secs) => assert_eq!(
+                secs, 1,
+                "the timeout must report the configured budget, not the exhausted remainder"
+            ),
+            other => panic!("err={other:?}"),
+        }
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= budget,
+            "the wait must use its whole budget, elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < budget * 3,
+            "the wait must not overrun its budget, elapsed={elapsed:?}"
+        );
+
+        let commands = transport.commands.lock().unwrap().clone();
+        assert!(
+            commands.iter().any(|c| c.contains("--list-windows")),
+            "the first scan must be attempted, commands: {commands:?}"
+        );
+
+        let upload_deadline = transport.upload_deadline.lock().unwrap().unwrap();
+        assert!(
+            upload_deadline <= started + budget + Duration::from_millis(100),
+            "the helper upload must carry the wait budget, deadline={upload_deadline:?}"
+        );
+
+        let requests = transport.requests.lock().unwrap().clone();
+        for (timeout, deadline) in requests {
+            assert!(
+                timeout.is_some(),
+                "every step of a wait must carry an exec timeout, deadline={deadline:?}"
+            );
+            assert!(
+                deadline <= started + budget + Duration::from_millis(100),
+                "every step of a wait must stay inside the wait budget, deadline={deadline:?}"
+            );
+        }
+    }
+
+    struct TimedProbeTransport {
+        anchor: Instant,
+        observed_at: Duration,
+        calls: std::sync::Mutex<usize>,
+        timeouts: std::sync::Mutex<Vec<Option<Duration>>>,
+    }
+
+    impl TimedProbeTransport {
+        fn new(anchor: Instant, observed_at: Duration) -> Self {
+            Self {
+                anchor,
+                observed_at,
+                calls: std::sync::Mutex::new(0),
+                timeouts: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl RemoteTransport for TimedProbeTransport {
+        fn test_connection(
+            &self,
+            _deadline: crate::transport::contract::Deadline,
+        ) -> std::result::Result<bool, crate::transport::contract::TransportError> {
+            Ok(true)
+        }
+
+        fn run_command(
+            &self,
+            req: &CommandRequest,
+        ) -> std::result::Result<CommandResult, crate::transport::contract::TransportError>
+        {
+            self.timeouts.lock().unwrap().push(req.timeout);
+            let call = {
+                let mut calls = self.calls.lock().unwrap();
+                *calls += 1;
+                *calls
+            };
+            if call == 1 {
+                return Ok(mk_result("", "", 0));
+            }
+            let wait_needed = self.observed_at.saturating_sub(self.anchor.elapsed());
+            if let Some(limit) = req.timeout {
+                if wait_needed > limit {
+                    std::thread::sleep(limit);
+                    return Err(
+                        crate::transport::contract::TransportError::ExecutionTimeout {
+                            request: req.id.clone(),
+                            after_secs: limit.as_secs(),
+                            remote_terminated: true,
+                        },
+                    );
+                }
+            }
+            std::thread::sleep(wait_needed);
+            let line = wait_win_json("0x2e01f16", "Virtuoso Target");
+            Ok(mk_result(&line, "", 0))
+        }
+
+        fn upload_text(
+            &self,
+            _req: &crate::transport::contract::UploadTextRequest,
+        ) -> std::result::Result<(), crate::transport::contract::TransportError> {
+            Ok(())
+        }
+
+        fn upload_file(
+            &self,
+            _req: &crate::transport::contract::UploadFileRequest,
+        ) -> std::result::Result<(), crate::transport::contract::TransportError> {
+            Ok(())
+        }
+
+        fn download_file(
+            &self,
+            _req: &crate::transport::contract::DownloadFileRequest,
+        ) -> std::result::Result<(), crate::transport::contract::TransportError> {
+            Ok(())
+        }
+
+        fn download_dir(
+            &self,
+            _req: &crate::transport::contract::DownloadDirRequest,
+        ) -> std::result::Result<(), crate::transport::contract::TransportError> {
+            Err(
+                crate::transport::contract::TransportError::UnsupportedOperation(
+                    "download_dir not supported".into(),
+                ),
+            )
+        }
+    }
+
+    #[test]
+    fn wait_matches_title_that_appears_late_within_four_second_budget() {
+        let anchor = Instant::now();
+        let transport = TimedProbeTransport::new(anchor, Duration::from_millis(3500));
+        let env = X11Env {
+            display: Some(":0".into()),
+            xauthority: None,
+        };
+        let budget = WaitBudget {
+            deadline: Deadline(anchor + Duration::from_secs(4)),
+            total_secs: 4,
+        };
+        let matched = wait_for_window_pattern(
+            &transport,
+            "/tmp/helper.py",
+            &env,
+            "Target",
+            Some(123),
+            budget,
+            &[],
+        )
+        .unwrap();
+        let elapsed = anchor.elapsed();
+        assert!(
+            matched,
+            "a title appearing at 3.5s must match within a 4s budget; timeouts={:?}",
+            transport.timeouts.lock().unwrap()
+        );
+        assert!(
+            elapsed >= Duration::from_millis(3400) && elapsed <= Duration::from_millis(4600),
+            "elapsed={elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn wait_returns_near_deadline_when_title_never_appears_in_four_second_budget() {
+        let transport = RecordingTransport::new();
+        let env = X11Env {
+            display: Some(":0".into()),
+            xauthority: None,
+        };
+        let start = Instant::now();
+        let budget = WaitBudget {
+            deadline: Deadline(start + Duration::from_secs(4)),
+            total_secs: 4,
+        };
+        let matched = wait_for_window_pattern(
+            &transport,
+            "/tmp/helper.py",
+            &env,
+            "NoSuchWindow",
+            Some(123),
+            budget,
+            &[],
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        assert!(!matched);
+        assert!(
+            elapsed >= Duration::from_millis(3500) && elapsed <= Duration::from_millis(4600),
+            "elapsed={elapsed:?}"
         );
     }
 
@@ -5640,7 +6182,7 @@ mod tests {
             &env,
             "NoSuchWindow",
             Some(123),
-            Deadline::from_now(Duration::from_millis(10)),
+            wait_budget(Duration::from_millis(10)),
             &[],
         )
         .unwrap();
