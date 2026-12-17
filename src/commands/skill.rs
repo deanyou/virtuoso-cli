@@ -238,7 +238,15 @@ pub fn eval(
 ///
 /// Shared by [`find`] and [`info`] so both answer from exactly the same
 /// source — when they disagreed, `info` was the one that lied.
-fn load_finder(cfg: &Config, refresh: bool) -> Result<SKILLFinder> {
+fn load_finder(
+    cfg: &Config,
+    refresh: bool,
+    query: &str,
+    mode: SearchMode,
+    limit: usize,
+    desc: bool,
+    suggest: bool,
+) -> Result<SKILLFinder> {
     let mut finder = SKILLFinder::new();
 
     if cfg.is_remote() {
@@ -252,12 +260,15 @@ fn load_finder(cfg: &Config, refresh: bool) -> Result<SKILLFinder> {
             let _ = crate::skill_finder::clear_cache(&host);
         }
 
-        let _ = crate::skill_finder::load_or_sync(&mut finder, &host, &target, ssh_key, cshrc)?;
+        let dir = crate::skill_finder::resolve_cache(&host, &target, ssh_key, cshrc)?;
+        finder.load_query(dir, query, mode, limit, desc, suggest)?;
     } else {
         if let Some(dir) = find_skill_finder_dir(cfg)? {
-            finder.load(&dir).map_err(|e| {
-                VirtuosoError::Config(format!("failed to load SKILL Finder: {}", e))
-            })?;
+            finder
+                .load_query(dir, query, mode, limit, desc, suggest)
+                .map_err(|e| {
+                    VirtuosoError::Config(format!("failed to load SKILL Finder: {}", e))
+                })?;
         }
     }
 
@@ -286,7 +297,15 @@ pub fn find(
     include_desc: bool,
 ) -> Result<Value> {
     let search_mode: SearchMode = mode.parse().unwrap_or(SearchMode::Fuzzy);
-    let finder = load_finder(ctx.config(), refresh)?;
+    let finder = load_finder(
+        ctx.config(),
+        refresh,
+        query,
+        search_mode,
+        limit,
+        include_desc,
+        false,
+    )?;
 
     let results: Vec<_> = finder
         .search(query, search_mode, limit, include_desc)
@@ -336,7 +355,15 @@ pub fn info(ctx: &crate::context::CommandContext, func_name: &str) -> Result<Val
         return Err(VirtuosoError::Config("function name is required".into()));
     }
 
-    let finder = load_finder(ctx.config(), false)?;
+    let finder = load_finder(
+        ctx.config(),
+        false,
+        func_name,
+        SearchMode::Exact,
+        1,
+        false,
+        true,
+    )?;
 
     if let Some(e) = finder
         .search(func_name, SearchMode::Exact, 1, false)
@@ -363,7 +390,7 @@ pub fn info(ctx: &crate::context::CommandContext, func_name: &str) -> Result<Val
         "func_name": func_name,
         "found": false,
         "reason": "no entry in the SKILL Finder databases",
-        "entries_loaded": finder.len(),
+        "entries_loaded": finder.source_count(),
         "suggestions": suggestions,
         "hint": "On IC23.1 an undocumented function is almost always an undefined \
                  one. Confirm with getd('<fn>) before calling it.",
