@@ -25,6 +25,8 @@
 
 #![allow(dead_code)]
 
+#[cfg(unix)]
+mod index;
 mod parser;
 
 pub use parser::{parse_fnd_directory, SkillEntry};
@@ -76,6 +78,29 @@ impl std::str::FromStr for SearchMode {
     }
 }
 
+fn matcher(query: &str, mode: SearchMode, desc: bool) -> impl Fn(&str, &str) -> bool + '_ {
+    let lower = query.to_lowercase();
+    let regex = if mode == SearchMode::Regex {
+        regex::Regex::new(&format!("(?i){query}")).ok()
+    } else {
+        None
+    };
+    move |name, description| match mode {
+        SearchMode::Exact => name == query,
+        SearchMode::Prefix if desc => name.to_lowercase().starts_with(&lower),
+        SearchMode::Suffix if desc => name.to_lowercase().ends_with(&lower),
+        SearchMode::Prefix => name.starts_with(query),
+        SearchMode::Suffix => name.ends_with(query),
+        SearchMode::Regex => regex
+            .as_ref()
+            .is_some_and(|r| r.is_match(name) || (desc && r.is_match(description))),
+        SearchMode::Fuzzy => {
+            name.to_lowercase().contains(&lower)
+                || (desc && description.to_lowercase().contains(&lower))
+        }
+    }
+}
+
 /// SKILL Finder for querying Cadence SKILL API documentation.
 pub struct SKILLFinder {
     /// Path to the SKILL Finder root directory
@@ -84,6 +109,7 @@ pub struct SKILLFinder {
     entries: Vec<SkillEntry>,
     /// Whether entries have been loaded from disk
     loaded: bool,
+    indexed_total: Option<usize>,
 }
 
 impl Default for SKILLFinder {
@@ -96,6 +122,7 @@ impl SKILLFinder {
     /// Create a new empty SKILL Finder
     pub fn new() -> Self {
         Self {
+            indexed_total: None,
             source_dir: None,
             entries: Vec::new(),
             loaded: false,
@@ -110,6 +137,7 @@ impl SKILLFinder {
     #[doc(hidden)]
     pub fn for_test(entries: Vec<SkillEntry>) -> Self {
         Self {
+            indexed_total: None,
             source_dir: None,
             entries,
             loaded: true,
@@ -125,10 +153,109 @@ impl SKILLFinder {
                 format!("SKILL Finder directory not found: {}", dir.display()),
             ));
         }
+        self.indexed_total = None;
         self.source_dir = Some(dir.clone());
         self.entries = parse_fnd_directory(&dir);
         self.loaded = true;
         Ok(())
+    }
+
+    pub(crate) fn load_query(
+        &mut self,
+        dir: PathBuf,
+        query: &str,
+        mode: SearchMode,
+        limit: usize,
+        desc: bool,
+        suggest: bool,
+    ) -> std::io::Result<()> {
+        #[cfg(not(unix))]
+        let _ = suggest;
+        if !dir.exists() {
+            return self.load(dir);
+        }
+        self.indexed_total = None;
+        let (search_mode, max_results) = if mode == SearchMode::Exact {
+            #[cfg(unix)]
+            {
+                let root = crate::runtime_paths::cache_subdir(&["finder-index-v1"]);
+                let Ok((entries, total)) = index::lookup(&dir, query, &root) else {
+                    return self.load(dir);
+                };
+                self.indexed_total = Some(total);
+                if !suggest || !entries.is_empty() {
+                    self.source_dir = Some(dir);
+                    self.entries = entries;
+                    self.loaded = true;
+                    return Ok(());
+                }
+                (SearchMode::Fuzzy, 10)
+            }
+            #[cfg(not(unix))]
+            return self.load(dir);
+        } else {
+            (mode, limit)
+        };
+        let matches = matcher(query, search_mode, desc);
+        let scan = |paths: &[PathBuf]| {
+            let mut best = std::collections::BTreeMap::<(String, usize), SkillEntry>::new();
+            let mut ordinal = 0usize;
+            let mut visit = |fields: [&str; 3], file: &str| {
+                let name = fields[0];
+                if best.len() == max_results
+                    && best
+                        .last_key_value()
+                        .is_some_and(|((last, _), _)| name >= last.as_str())
+                {
+                    return;
+                }
+                if matches(name, fields[2]) {
+                    best.insert((name.to_owned(), ordinal), parser::owned(fields, file));
+                    ordinal += 1;
+                    if best.len() > max_results {
+                        best.pop_last();
+                    }
+                }
+            };
+            if max_results > 0 {
+                for path in paths {
+                    let content = std::fs::read_to_string(path)?;
+                    let file = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("unknown");
+                    parser::visit_fields(&content, |fields| visit(fields, file));
+                }
+            }
+            Ok::<Vec<SkillEntry>, std::io::Error>(best.into_values().collect())
+        };
+        #[cfg(unix)]
+        if max_results <= 1024 {
+            if let Ok(entries) = index::search(&dir, query, search_mode, max_results, desc, scan) {
+                self.source_dir = Some(dir);
+                self.entries = entries;
+                self.loaded = true;
+                return Ok(());
+            }
+        }
+        let paths: Vec<_> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|item| item.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "fnd"))
+            .collect();
+        let Ok(entries) = scan(&paths) else {
+            return self.load(dir);
+        };
+        self.source_dir = Some(dir);
+        self.entries = entries;
+        self.loaded = true;
+        Ok(())
+    }
+
+    pub(crate) fn source_count(&self) -> usize {
+        self.indexed_total.unwrap_or(self.entries.len())
     }
 
     /// Check if entries are loaded
@@ -167,99 +294,15 @@ impl SKILLFinder {
             return Vec::new();
         }
 
-        let results: Vec<&SkillEntry> = if include_desc {
-            self.search_with_description(query, mode)
-        } else {
-            match mode {
-                SearchMode::Exact => self.exact_match(query),
-                SearchMode::Prefix => self.prefix_match(query),
-                SearchMode::Suffix => self.suffix_match(query),
-                SearchMode::Regex => self.regex_match(query),
-                SearchMode::Fuzzy => self.fuzzy_match(query),
-            }
-        };
-
-        let mut sorted: Vec<_> = results;
+        let matches = matcher(query, mode, include_desc);
+        let mut sorted: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|e| matches(&e.name, &e.description))
+            .collect();
         sorted.sort_by(|a, b| a.name.cmp(&b.name));
-
-        sorted.into_iter().take(limit).collect()
-    }
-
-    /// Name OR description match. Used when `include_desc` is true.
-    /// For non-fuzzy modes we fall back to the same name-only matcher so
-    /// users don't get surprising description-only hits for `prefix:`/`suffix:`
-    /// (which are name-shape filters by definition).
-    fn search_with_description(&self, query: &str, mode: SearchMode) -> Vec<&SkillEntry> {
-        let q = query.to_lowercase();
-        match mode {
-            SearchMode::Exact => self.exact_match(query),
-            SearchMode::Prefix => self
-                .entries
-                .iter()
-                .filter(|e| e.name.to_lowercase().starts_with(&q))
-                .collect(),
-            SearchMode::Suffix => self
-                .entries
-                .iter()
-                .filter(|e| e.name.to_lowercase().ends_with(&q))
-                .collect(),
-            SearchMode::Regex => {
-                let pattern = match regex::Regex::new(&format!("(?i){query}")) {
-                    Ok(p) => p,
-                    Err(_) => return Vec::new(),
-                };
-                self.entries
-                    .iter()
-                    .filter(|e| pattern.is_match(&e.name) || pattern.is_match(&e.description))
-                    .collect()
-            }
-            SearchMode::Fuzzy => self
-                .entries
-                .iter()
-                .filter(|e| {
-                    let name = e.name.to_lowercase();
-                    let desc = e.description.to_lowercase();
-                    name.contains(&q) || desc.contains(&q)
-                })
-                .collect(),
-        }
-    }
-
-    fn exact_match(&self, query: &str) -> Vec<&SkillEntry> {
-        self.entries.iter().filter(|e| e.name == query).collect()
-    }
-
-    fn prefix_match(&self, query: &str) -> Vec<&SkillEntry> {
-        self.entries
-            .iter()
-            .filter(|e| e.name.starts_with(query))
-            .collect()
-    }
-
-    fn suffix_match(&self, query: &str) -> Vec<&SkillEntry> {
-        self.entries
-            .iter()
-            .filter(|e| e.name.ends_with(query))
-            .collect()
-    }
-
-    fn regex_match(&self, query: &str) -> Vec<&SkillEntry> {
-        match regex::Regex::new(&format!("(?i){}", query)) {
-            Ok(pattern) => self
-                .entries
-                .iter()
-                .filter(|e| pattern.is_match(&e.name))
-                .collect(),
-            Err(_) => Vec::new(),
-        }
-    }
-
-    fn fuzzy_match(&self, query: &str) -> Vec<&SkillEntry> {
-        let q = query.to_lowercase();
-        self.entries
-            .iter()
-            .filter(|e| e.name.to_lowercase().contains(&q))
-            .collect()
+        sorted.truncate(limit);
+        sorted
     }
 
     /// Format search results for CLI output
@@ -602,24 +645,26 @@ pub fn load_or_sync(
     ssh_key: Option<&str>,
     cadence_cshrc: Option<&str>,
 ) -> std::io::Result<PathBuf> {
-    if let Some(cache) = cache_dir(host) {
-        if cache.exists() {
-            let count = cache_file_count(host);
-            if count > 0 {
-                finder.load(&cache)?;
-                return Ok(cache);
-            }
-        }
-    }
-
-    let _ = sync_from_remote(host, ssh_target, ssh_key, cadence_cshrc, Some(|_: &str| ()))?;
-
-    let cache = cache_dir(host).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "Cache directory not found")
-    })?;
-
+    let cache = resolve_cache(host, ssh_target, ssh_key, cadence_cshrc)?;
     finder.load(&cache)?;
     Ok(cache)
+}
+
+pub(crate) fn resolve_cache(
+    host: &str,
+    ssh_target: &str,
+    ssh_key: Option<&str>,
+    cadence_cshrc: Option<&str>,
+) -> std::io::Result<PathBuf> {
+    if let Some(cache) = cache_dir(host) {
+        if cache.exists() && cache_file_count(host) > 0 {
+            return Ok(cache);
+        }
+    }
+    sync_from_remote(host, ssh_target, ssh_key, cadence_cshrc, Some(|_: &str| ()))?;
+    cache_dir(host).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "Cache directory not found")
+    })
 }
 
 /// Clear cache for a host
@@ -679,6 +724,49 @@ pub struct SearchOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_search_matches_stable_full_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("sample.fnd"),
+            r#"
+            ("zz" "0" "db")
+            ("dbB" "1" "")
+            ("dbA" "first" "")
+            ("dbA" "second" "")
+            ("DB" "2" "")
+            ("Δdb" "3" "Δ")
+            ("dbA" "third" "")
+        "#,
+        )
+        .unwrap();
+        let mut full = SKILLFinder::new();
+        full.load(dir.path()).unwrap();
+        for (mode, query) in [
+            (SearchMode::Fuzzy, "db"),
+            (SearchMode::Fuzzy, "δ"),
+            (SearchMode::Prefix, "db"),
+            (SearchMode::Suffix, "DB"),
+            (SearchMode::Regex, "^db"),
+            (SearchMode::Regex, "["),
+            (SearchMode::Fuzzy, ""),
+        ] {
+            for desc in [false, true] {
+                for limit in [0, 1, 2, 3, 50, usize::MAX] {
+                    let mut streamed = SKILLFinder::new();
+                    streamed
+                        .load_query(dir.path().to_owned(), query, mode, limit, desc, false)
+                        .unwrap();
+                    let expected = full.search(query, mode, limit, desc);
+                    assert_eq!(
+                        serde_json::to_value(streamed.entries).unwrap(),
+                        serde_json::to_value(expected).unwrap()
+                    );
+                }
+            }
+        }
+    }
 
     // -- remote finder discovery (defect K) ---------------------------------
 
