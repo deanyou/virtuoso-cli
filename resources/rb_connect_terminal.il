@@ -10,9 +10,12 @@
 ; Creates a short wire path at the terminal pin position and labels it
 ; with the net name. Terminals sharing the same label are connected.
 
-procedure(RB_connectTerminal(cv instName termName netName)
-  let((inst term pinFig pinBox center wire net labelId stubEnd)
-    inst = car(setof(i cv~>instances strcmp(i~>name instName)==0))
+procedure(RB_connectTerminal(cv instName termName netName @optional instIndex)
+  prog((inst term pin pinFig pinBox center wires labelId stubEnd)
+    inst = if(instIndex
+      then instIndex[instName]
+      else car(setof(i cv~>instances strcmp(i~>name instName)==0))
+    )
     unless(inst
       printf("  [ERROR] Instance %s not found\n" instName)
       return(nil))
@@ -21,7 +24,11 @@ procedure(RB_connectTerminal(cv instName termName netName)
       printf("  [ERROR] Terminal %s not found on %s\n" termName instName)
       return(nil))
     ; Get pin position in cellview coordinates
-    pinFig = car(car(term~>pins)~>figs)
+    pin = car(term~>pins)
+    unless(pin && pin~>fig
+      printf("  [ERROR] No pin figure for %s.%s\n" instName termName)
+      return(nil))
+    pinFig = pin~>fig
     pinBox = dbTransformBBox(pinFig~>bBox inst~>transform)
     center = list(
       quotient(plus(xCoord(lowerLeft(pinBox)) xCoord(upperRight(pinBox))) 2.0)
@@ -33,14 +40,17 @@ procedure(RB_connectTerminal(cv instName termName netName)
       then stubEnd = list(car(center) - 0.25  cadr(center))  ; left stub for Gate
       else stubEnd = list(car(center) + 0.25  cadr(center))  ; right stub for D/S/B
     )
-    ; Create wire path on "wire" layer
-    wire = dbCreatePath(cv list("wire" "drawing") list(center stubEnd) 0.0625)
-    ; Create net label
-    labelId = dbCreateLabel(cv list("wire" "label") stubEnd netName
-                "lowerLeft" "R0" "stick" 0.0625)
-    ; Associate label with wire
-    when(wire && labelId
-      dbAddFigToFigGroup(wire labelId))
-    t
+    wires = schCreateWire(cv "draw" "full" list(center stubEnd) 0.0625 0.0625 0.0)
+    unless(wires
+      printf("  [ERROR] Cannot draw stub for %s.%s\n" instName termName)
+      return(nil))
+    ; Delete only the newly returned wires if labelling returns nil or raises.
+    unwindProtect(
+      labelId = schCreateWireLabel(cv car(wires) stubEnd netName
+                  "lowerLeft" "R0" "stick" 0.0625 nil)
+      unless(labelId
+        foreach(wire wires dbDeleteObject(wire)))
+    )
+    return(if(labelId then t else nil))
   )
 )
