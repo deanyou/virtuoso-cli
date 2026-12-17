@@ -310,7 +310,7 @@ const WAIT_SAMPLE_GAP: Duration = Duration::from_millis(100);
 
 /// A deadline plus the total budget it came from, so an exhausted budget reports the configured timeout.
 #[derive(Clone, Copy)]
-struct WaitBudget {
+pub struct WaitBudget {
     deadline: Deadline,
     total_secs: u64,
 }
