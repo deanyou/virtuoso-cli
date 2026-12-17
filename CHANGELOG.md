@@ -4,6 +4,74 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.3.9] - 2026-12-18
+
+The first release that carries the X11 read path, the bridge read path and the
+CIW submit path beyond the 1.3.6 baseline. Every item below was verified
+against a live Virtuoso before it was merged; the release workflow now also
+asserts that the binaries it publishes report the release version.
+
+### Fixed
+
+- **A single child window is no longer missed.** `xwininfo` reports one child
+  as `1 child:`, not `children:`. The X11 helper only parsed the plural form,
+  so a display with exactly one window looked empty (`#177`).
+- **The X11 wait honours its timeout to the millisecond.** `--timeout` is a
+  total wall-clock budget measured from the start of the action, the initial
+  scan included. The helper preparation, the upload and the Xauthority probe
+  now share that deadline with the polling loop instead of carrying their own
+  timeouts, and a probe that expires early while budget remains no longer
+  ends the wait (`#187`).
+- **A wait that never scanned successfully reports a timeout.** If the very
+  first scan never completed, the action reports a probe timeout rather than
+  claiming the window was absent (`#162`).
+- **A CIW submission cannot outrun the host deadline.** The guarded
+  submission checks the remaining budget before continuing a slow CIW
+  write, and a lost receipt is routed to manual recovery (`#162`).
+- **`cell info` keeps the counts when the cellview does not match.** A
+  cellview mismatch now carries the observed counts, and a boolean net flag
+  stays visible even when the net is named like a secret (`#162`).
+
+### Added
+
+- **`vcli cell info --counts` reads identity and four counts in one Bridge
+  request** instead of one request per count (`#166`).
+- **Batch typed cellview reads.** Several cellviews can be read in one
+  readonly Bridge call; a cellview that does not match is rejected and
+  duplicate entries keep their order (`#169`).
+- **`vcli maestro job logs` reads only the trailing blocks of a local Spectre
+  log**, with the line count capped by `--tail` (`#168`).
+- **A verified remote SKILL upload cache, opt in.** With
+  `VB_SKILL_UPLOAD_CACHE=1` the CLI reuses a previously uploaded SKILL file
+  when its checksum still matches. It is off by default (`#164`).
+- **An exact-lookup index for the SKILL finder**, so an exact hit no longer
+  has to scan every field (`#167`).
+- **`vcli schematic build` validates before it writes.** Conflicting nets, a
+  missing master and an unparsable parameter expression are rejected before
+  the cellview is opened (`#160`).
+- **A release gate that asserts the shipped binaries report the release
+  version**, so a mismatched asset cannot reach a Release (`#174`).
+- **A log comparison script that cannot pass on two empty outputs.** It
+  requires both sides to exit 0 and to return the expected line count before
+  it compares bytes, and it refuses two paths that resolve to the same file
+  (`#186`).
+
+### Changed
+
+- **The daemon polls adaptively.** The first callback polls are shorter and
+  the sleeps are capped at the deadline, so a request that cannot be served
+  in time is refused instead of being retried past its deadline. A request
+  with `timeout = 0` is rejected rather than being submitted and left to
+  time out, and the channel stays usable afterwards (`#165`).
+
+### Notes for operators
+
+- The published Linux x86_64 binaries still require glibc 2.34 (the RHEL 9
+  baseline), as in 1.3.8.
+- A same-host second `vcli tunnel attach` can still fail to bind its local
+  forward port. That is tracked separately from the upload cache and is not a
+  cache regression.
+
 ## [1.3.8] - 2026-12-15
 
 Release engineering only. No CLI, bridge or protocol behaviour changed: the
