@@ -716,3 +716,49 @@ fn legacy_state_file_tracks_active_cache_root() {
         None => env::remove_var("VB_HOME"),
     }
 }
+
+/// The Ready box must be drawn at most once per session. Repeated `vcli()`
+/// calls in the CIW used to print a second identical box, which made the
+/// output look like two bridges were running (they were not — both boxes
+/// carried the same session id and port).
+#[test]
+fn ramic_bridge_banner_is_idempotent() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/ramic_bridge.il");
+    let src =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+
+    assert!(
+        src.contains("RBBannerShown"),
+        "ramic_bridge.il should track banner state via RBBannerShown"
+    );
+
+    let banner_idx = src
+        .find("procedure(RBPrintBanner()")
+        .expect("ramic_bridge.il should still define RBPrintBanner()");
+    let banner = &src[banner_idx..];
+    let banner_end = banner.find("\nprocedure(").unwrap_or(banner.len());
+    assert!(
+        banner[..banner_end].contains("RBBannerShown = t"),
+        "RBPrintBanner() must set RBBannerShown so repeat calls stay one-line"
+    );
+
+    let vcli_idx = src
+        .find("procedure(vcli()")
+        .expect("ramic_bridge.il should still define vcli()");
+    let vcli = &src[vcli_idx..];
+    let vcli_end = vcli.find("\nprocedure(").unwrap_or(vcli.len());
+    let vcli_body = &vcli[..vcli_end];
+    assert!(
+        vcli_body.contains("RBBannerShown"),
+        "vcli() must consult RBBannerShown before drawing the Ready box"
+    );
+    assert!(
+        vcli_body.contains("already running"),
+        "vcli() must tell the user the bridge is already running"
+    );
+
+    assert!(
+        src.contains("RBBannerShown = nil"),
+        "RBStop()/RBStopAll() must reset RBBannerShown so the next session prints a fresh box"
+    );
+}

@@ -69,6 +69,7 @@ unless(boundp('RBLocal)      RBLocal      = nil)
 unless(boundp('RBEcho)       RBEcho       = nil)
 unless(boundp('RBDLog)       RBDLog       = nil)
 unless(boundp('RBShowBanner) RBShowBanner = nil) ; t = print banner when next PORT: arrives
+unless(boundp('RBBannerShown) RBBannerShown = nil)
 unless(boundp('RBDVersion)   RBDVersion   = "")  ; set from VERSION: line before PORT:
 
 ; IPC process handle — must survive reload so we don't spawn a second daemon.
@@ -236,6 +237,7 @@ procedure(RBStop()
 		ipcKillProcess(RBIpc)
 		RBDeleteSession(RBSessionId)
 		RBPort = 0   ; clear stale port so next start shows correct value
+		RBBannerShown = nil
 	else
 		printf("[RAMIC Bridge] is already down\n" )
 	)
@@ -250,6 +252,7 @@ procedure(RBStopAll()
     sh(sprintf(nil "pgrep -f 'virtuoso-daemon' | xargs -r kill 2>/dev/null; sleep 2; pgrep -f 'virtuoso-daemon' | xargs -r kill -9 2>/dev/null; fuser -k %d/tcp 2>/dev/null" RBPort))
     RBDeleteSession(RBSessionId)
     RBIpc = 'unbound
+    RBBannerShown = nil
     printf("[RAMIC Bridge] RBStopAll: all daemon processes killed, port %d released\n" RBPort)
 )
 
@@ -465,6 +468,7 @@ procedure(RBPrintEmptyLines()
 
 procedure(RBPrintBanner()
     let((home daemonDisp ver)
+        RBBannerShown = t
         home = getShellEnvVar("HOME")
         ; Replace $HOME prefix with ~ for a compact path display
         daemonDisp = RBDPath
@@ -496,8 +500,14 @@ procedure(RBPrintBanner()
 
 procedure(vcli()
     if(boundp('RBIpc) && ipcIsAliveProcess(RBIpc) && RBPort > 0 then
-        ; Already running — print banner immediately (port already known).
-        RBPrintBanner()
+        ; the tunnel-connect flow reads session / port / ssh / version from this line
+        if(RBBannerShown then
+            printf("[vcli] Bridge already running — Session: %s  Port: %d  SSH: %d  Version: %s\n"
+                RBSessionId RBPort RBsshPort if(RBDVersion != "" then RBDVersion else "?"))
+            printf("[vcli] Ready banner already shown for this session; call RBPrintBanner() to redraw it.\n")
+        else
+            RBPrintBanner()
+        )
     else
         ; Starting fresh — set flag so RBIpcErrHandler prints banner on PORT arrival.
         RBShowBanner = t
