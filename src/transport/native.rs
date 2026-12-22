@@ -1,9 +1,9 @@
 //! Native (russh-based) SSH transport — step 3 of the native-transport plan.
 //!
-//! This is the *direct-connect* client: a single SSH connection per operation,
-//! public-key auth, and `known_hosts` host-key verification. It implements the
-//! same `RemoteTransport` contract as `OpenSshTransport`, so business modules
-//! hold it behind `Arc<dyn RemoteTransport>` exactly as they do today.
+//! This is the *direct-connect* client: one SSH connection per transport, reused
+//! across operations, with public-key auth and `known_hosts` host-key
+//! verification. It implements the same `RemoteTransport` contract as
+//! `OpenSshTransport`, so business modules still hold it behind `Arc<dyn RemoteTransport>`.
 //!
 //! Scope (this increment) vs the full design:
 //! - ✅ single-hop direct connection (`VB_REMOTE_HOST` only);

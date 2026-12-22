@@ -9,12 +9,16 @@ CLI tool for controlling Cadence Virtuoso from the command line. Three binaries:
 cargo build                          # debug build
 cargo build --release
 cargo build --features daemon        # required to build virtuoso-daemon
-cargo test                           # 369 unit + 116 integration tests, no live Virtuoso needed
+cargo test                           # 1678 unit + 223 integration tests, no live Virtuoso needed
 cargo clippy -- -D warnings
 cargo fmt --check
 ```
 
 All CI checks must pass. Run `cargo test && cargo clippy -- -D warnings && cargo fmt --check` before finishing any task.
+
+The test counts move with the suite; re-derive them with
+`grep -rn "#\[test\]" src/ | wc -l` (unit) and
+`grep -rn "#\[test\]" tests/ | wc -l` (integration).
 
 ## Source Layout
 

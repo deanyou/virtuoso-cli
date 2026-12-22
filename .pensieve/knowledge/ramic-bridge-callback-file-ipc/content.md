@@ -93,12 +93,16 @@ ls /tmp/.ramic_cb_* 2>/dev/null
 | 文件 | 状态 |
 |------|------|
 | `src/daemon/main.rs` | **活跃**，`cargo build --features daemon --bin virtuoso-daemon` |
-| `resources/daemons/ramic_bridge_daemon_3.py` | **遗留**，不再使用 |
-| `resources/daemons/ramic_bridge_daemon_27.py` | **遗留**，不再使用 |
+| `resources/daemons/virtuoso-daemon-{x86_64,aarch64}` | **活跃**，随发布分发的预编译二进制（v1.3.9） |
+| `resources/daemons/ramic_bridge_daemon_*.py` | **已删除**，仓库里不再保留 Python daemon |
 
-`ramic_bridge.il` 中 `RBDPath` 解析顺序：
-1. `RB_DAEMON_PATH` 环境变量
-2. `~/.cargo/bin/virtuoso-daemon`（cargo install 路径）
+`ramic_bridge.il` 中 `RBDPath` 解析顺序（`RBResolveDaemonPath()`）：
+1. 部署路径（install.sh / `vcli tunnel start` 把 `__DAEMON_PATH__` 替换成绝对路径）
+2. `RB_DAEMON_PATH` 环境变量
+3. `/opt/virtuoso-cli/bin/virtuoso-daemon`（共享安装）
+4. `/usr/local/bin/virtuoso-daemon`
+5. `~/.local/bin/virtuoso-daemon`
+6. `~/.cargo/bin/virtuoso-daemon`（cargo install 路径）
 
 ## When to Use
 - 调试 `vcli skill exec` 每次调用都 TimeoutError（第一次也超时）
