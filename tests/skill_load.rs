@@ -49,12 +49,14 @@ impl Bridge {
                 }
             }
         });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("home")).unwrap();
         Self {
             port,
             requests,
             stop,
             worker: Some(worker),
-            dir: tempfile::tempdir().unwrap(),
+            dir,
         }
     }
 
@@ -63,11 +65,15 @@ impl Bridge {
         cmd.env_clear();
         #[cfg(windows)]
         cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+        #[cfg(unix)]
+        cmd.env("HOME", self.dir.path().join("home"));
         cmd.env("VB_HOME", self.dir.path())
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("VB_REMOTE_HOST", "localhost")
             .env("VB_PORT", self.port.to_string())
             .env("VCLI_CAPABILITY", capability)
+            .env("VB_TARGETS_FILE", self.dir.path().join("targets.yaml"))
+            .env("VB_CONFIG_DIR", self.dir.path().join("config"))
             .current_dir(self.dir.path())
             .args(["--format", "json"])
             .args(args)
@@ -281,4 +287,23 @@ fn cell_counts_fail_closed_and_plain_info_stays_small() {
         v,
         serde_json::json!({"lib":"demo","cell":"inv","view":"schematic"})
     );
+}
+
+#[test]
+fn home_targets_yaml_cannot_redirect_the_mock_bridge() {
+    let bridge = Bridge::new(b"\x02t");
+    let home = bridge.dir.path().join("home");
+    std::fs::create_dir_all(home.join(".vcli")).unwrap();
+    std::fs::write(
+        home.join(".vcli/targets.yaml"),
+        "active_target: decoy\ntargets:\n  decoy:\n    remote_host: localhost\n    port: 1\n",
+    )
+    .unwrap();
+    let out = bridge.run("admin", &["skill", "exec", "1+1"]);
+    assert_success(&out);
+    let sent = bridge
+        .requests
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    assert!(sent.contains("1+1"), "{sent}");
 }
