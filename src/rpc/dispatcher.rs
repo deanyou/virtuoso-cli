@@ -115,13 +115,10 @@ static DECLARED_PARAMS: Lazy<std::collections::HashMap<String, (String, Vec<Stri
 /// Before this, extra keys were dropped without a trace, so "the argument was
 /// wrong" and "the argument was honoured" produced identical output:
 /// `schematic.list_instances {"lib":"DESIGN_LIB","cell":"no_such_cell"}`
-/// answered with the twelve instances of whatever cellview happened to be
-/// open. The schema declares every method's parameters already, so the check
-/// is mechanical — and any dispatch arm that reads an undeclared key is caught
-/// by `every_param_a_dispatch_arm_reads_is_declared_in_the_schema` below.
-///
-/// Methods the built-in schema does not know about are plugin-provided and
-/// carry their own contract; leave them alone.
+/// answered with the instances of whatever cellview happened to be open. The
+/// schema declares every method's parameters, so the check is mechanical, and
+/// `every_param_a_dispatch_arm_reads_is_declared_in_the_schema` catches an arm
+/// that reads an undeclared key. Plugin methods carry their own contract.
 fn reject_undeclared_params(method: &str, params: &Value) -> Result<()> {
     let (Some((summary, declared)), Some(obj)) = (DECLARED_PARAMS.get(method), params.as_object())
     else {
@@ -1111,7 +1108,7 @@ impl RpcDispatcher {
                     .get("refresh")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                commands::skill::find(ctx, mode, &query, limit, include_desc, refresh)
+                commands::skill::find(ctx, &query, mode, limit, refresh, include_desc)
             }
             "info" => {
                 let ctx = &self.ctx;
@@ -1233,12 +1230,10 @@ fn json_str_or(value: Option<&Value>, default: &str) -> Result<String> {
 /// default. The previous `json_i64_or` did `as_i64().unwrap_or(0)`, so both
 /// `{"x": -1.5}` and `{"x": "7"}` placed the instance at the origin and
 /// returned `status: ok` — a schematic that is quietly wrong, which costs more
-/// than one that refuses to build.
-///
-/// Floats are accepted because `dbCreateInst`'s `l_point` is in user units
-/// (IC23.1 `skdfref.fnd`: *"an origin and orientation specified by l_point"*),
-/// and the schematic grid is 0.0625 — half the placements in `amp` are not
-/// integers.
+/// than one that refuses to build. Floats are accepted because `dbCreateInst`'s
+/// `l_point` is in user units (IC23.1 `skdfref.fnd`: *"an origin and orientation
+/// specified by l_point"*), and the grid is 0.0625 — half the placements in
+/// `amp` are not integers.
 fn json_coord_or(value: Option<&Value>, field: &str, default: f64) -> Result<f64> {
     match value {
         None | Some(Value::Null) => Ok(default),
@@ -2324,5 +2319,41 @@ mod tests {
         let val = result.unwrap();
         let obj = val.as_object().unwrap();
         assert_eq!(obj.get("name").unwrap().as_str().unwrap(), "M1");
+    }
+
+    /// #195: `skill.find` must forward the caller's parameters in the order
+    /// `commands::skill::find` expects. Both pairs had been swapped, so every
+    /// RPC call searched the literal string "fuzzy" and echoed the caller's
+    /// query back as the search mode.
+    #[test]
+    #[serial_test::serial]
+    fn the_skill_find_arm_forwards_the_caller_parameters_in_order() {
+        let saved = std::env::var_os("VB_SKILL_FINDER_DIR");
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("VB_SKILL_FINDER_DIR", dir.path());
+        let target = crate::target::TargetConfig::default();
+        let cfg = crate::config::Config::from_target(&target, "local").unwrap();
+        let ctx = crate::context::CommandContext::new(cfg, None).unwrap();
+        let dispatcher = RpcDispatcher::new(ctx);
+        let client = crate::client::bridge::VirtuosoClient::new("127.0.0.1", 9, 1);
+
+        let params = serde_json::json!({
+            "query": "gdmcancel",
+            "mode": "prefix",
+            "limit": 3,
+            "include_desc": true
+        });
+        let out = dispatcher
+            .dispatch_skill(&client, "find", params)
+            .expect("skill.find must answer from an empty local finder");
+
+        match saved {
+            Some(v) => std::env::set_var("VB_SKILL_FINDER_DIR", v),
+            None => std::env::remove_var("VB_SKILL_FINDER_DIR"),
+        }
+
+        assert_eq!(out["query"], serde_json::json!("gdmcancel"));
+        assert_eq!(out["mode"], serde_json::json!("prefix"));
+        assert_eq!(out["include_desc"], serde_json::json!(true));
     }
 }
