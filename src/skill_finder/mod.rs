@@ -400,13 +400,12 @@ where
     std::fs::create_dir_all(&cache)?;
 
     // The pre-account layout put the .fnd files straight into the host dir.
-    if let Some(legacy) = crate::runtime_paths::cache_subdir(&["skill_finder", host]) {
-        if let Ok(entries) = std::fs::read_dir(&legacy) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() && path.extension().is_some_and(|e| e == "fnd") {
-                    let _ = std::fs::remove_file(path);
-                }
+    let legacy = crate::runtime_paths::cache_subdir(&["skill_finder", host]);
+    if let Ok(entries) = std::fs::read_dir(&legacy) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().is_some_and(|e| e == "fnd") {
+                let _ = std::fs::remove_file(path);
             }
         }
     }
