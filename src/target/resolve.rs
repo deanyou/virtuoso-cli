@@ -1,14 +1,9 @@
 //! Target selection and resolution.
 //!
 //! Owns the precedence rules that pick the effective configuration for one
-//! invocation:
-//!
-//! 1. explicit `--target` and `--profile` are mutually exclusive (error);
-//! 2. explicit `--target` wins over everything;
-//! 3. explicit `--profile` beats an ambient `VB_TARGET`;
-//! 4. a non-empty ambient `VB_TARGET` is treated as a target selection;
-//! 5. otherwise the `active_target` from `targets.yaml`;
-//! 6. otherwise fall back to legacy profile/env defaults.
+//! invocation: explicit `--target` > explicit `--profile` > ambient
+//! `VB_TARGET` > the `active_target` from `targets.yaml` > legacy
+//! profile/env defaults. `--target` and `--profile` are mutually exclusive.
 //!
 //! The resolver never starts a daemon and never reads tokens: it only turns a
 //! name into an immutable [`Config`]. Connection lifecycle and identity
@@ -45,8 +40,7 @@ pub struct ResolvedTarget {
 }
 
 /// Decide which selection applies from explicit CLI flags plus ambient
-/// configuration. Pure selection: never starts a daemon, never reads tokens,
-/// and never resolves the selected target itself.
+/// configuration. Pure selection: never starts a daemon, never reads tokens.
 pub fn resolve_selection(
     cli_target: Option<&str>,
     cli_profile: Option<&str>,
@@ -76,6 +70,38 @@ pub fn resolve_selection(
             Ok(Selection::LegacyEnv)
         }
     }
+}
+
+/// Decide which selection applies, optionally skipping the target layer.
+///
+/// `no_target` is the escape hatch behind `--no-target` / `VB_NO_TARGET=1`:
+/// the ambient `VB_TARGET` and the `active_target` from `targets.yaml` are
+/// ignored, so a script or a test resolves from the environment alone.
+pub fn resolve_selection_with(
+    cli_target: Option<&str>,
+    cli_profile: Option<&str>,
+    no_target: bool,
+) -> Result<Selection, VirtuosoError> {
+    if no_target {
+        if cli_target.is_some() {
+            return Err(VirtuosoError::Config(
+                "--target and --no-target are mutually exclusive".into(),
+            ));
+        }
+        return match cli_profile {
+            Some(profile) => Ok(Selection::CliProfile(profile.to_string())),
+            None => Ok(Selection::LegacyEnv),
+        };
+    }
+    resolve_selection(cli_target, cli_profile)
+}
+
+/// Whether the invocation asked for the target layer to be skipped.
+pub fn no_target_requested(flag: bool) -> bool {
+    flag || matches!(
+        std::env::var("VB_NO_TARGET").as_deref().map(str::trim),
+        Ok("1") | Ok("true") | Ok("yes") | Ok("on")
+    )
 }
 
 /// Resolve a target name into its immutable configuration. Errors if the
@@ -170,6 +196,30 @@ mod tests {
 
     #[serial]
     #[test]
+    fn no_target_skips_the_ambient_target() {
+        std::env::set_var("VB_TARGET", "prod");
+        let sel = resolve_selection_with(None, None, true).unwrap();
+        std::env::remove_var("VB_TARGET");
+        assert_eq!(sel, Selection::LegacyEnv);
+    }
+
+    #[test]
+    fn no_target_and_cli_target_conflict() {
+        let err = resolve_selection_with(Some("prod"), None, true).unwrap_err();
+        assert!(err.to_string().contains("mutually exclusive"));
+    }
+
+    #[serial]
+    #[test]
+    fn no_target_env_var_requests_the_escape_hatch() {
+        std::env::set_var("VB_NO_TARGET", "1");
+        let requested = no_target_requested(false);
+        std::env::remove_var("VB_NO_TARGET");
+        assert!(requested);
+    }
+
+    #[serial]
+    #[test]
     fn cli_profile_overrides_env_target() {
         std::env::set_var("VB_TARGET", "prod");
         let sel = resolve_selection(None, Some("analog")).unwrap();
@@ -186,13 +236,10 @@ mod tests {
     /// Run `body` with `VB_TARGETS_FILE` pointed at a temp targets.yaml, then
     /// restore the previous value.
     ///
-    /// Pointing `HOME` at a temp dir does **not** isolate
-    /// `TargetManager::load()`: on Windows `dirs::home_dir()` resolves to
-    /// `FOLDERID_Profile` and ignores `HOME` entirely, so a HOME-based helper
-    /// silently loads the real user profile there and every "config exists"
-    /// assertion degrades to the empty-config path. `VB_TARGETS_FILE` is
-    /// honoured identically on every platform, so these tests assert the same
-    /// behaviour everywhere.
+    /// Pointing `HOME` at a temp dir does not isolate `TargetManager::load()`:
+    /// on Windows `dirs::home_dir()` resolves to `FOLDERID_Profile` and ignores
+    /// `HOME`, so a HOME-based helper silently loads the real user profile.
+    /// `VB_TARGETS_FILE` is honoured identically on every platform.
     fn with_targets_dir<T>(body: impl FnOnce(&std::path::Path) -> T) -> T {
         let original = std::env::var_os("VB_TARGETS_FILE");
         let temp = tempfile::tempdir().unwrap();

@@ -10,22 +10,18 @@ pub(crate) fn skill_upload_cache_enabled() -> bool {
 
 /// Functional role split for the multi-host EDA layout.
 ///
-/// A single EDA environment may have several distinct hosts:
-///   - **GUI host**: where Virtuoso CIW/GUI runs (used for X11, bootstrap)
-///   - **deploy host**: where bridge files are pushed (often the same as GUI)
-///   - **daemon host**: where the RAMIC/HBridge daemon listens (compute node)
-///   - **spectre host**: where Spectre executes (compute node, possibly
-///     on HPC batch queues)
+/// A single EDA environment may have several distinct hosts: the **GUI
+/// host** (Virtuoso CIW/GUI, used for X11 and bootstrap), the **deploy
+/// host** (where bridge files are pushed), the **daemon host** (where the
+/// RAMIC/HBridge daemon listens) and the **spectre host** (where Spectre
+/// executes, possibly on HPC batch queues).
 ///
-/// For the common single-host setup, all roles collapse onto
-/// `VB_REMOTE_HOST`. When roles diverge (CIW on bastion, daemon on
-/// compute-42, Spectre on hpc-7), each can be set independently via
+/// For the common single-host setup all roles collapse onto
+/// `VB_REMOTE_HOST`; when they diverge each is set independently via
 /// `VB_GUI_HOST` / `VB_DEPLOY_HOST` / `VB_DAEMON_HOST` / `VB_SPECTRE_HOST`.
-/// SSH topology (jump host, ssh user/key) is shared across all roles.
-///
+/// SSH topology (jump host, ssh user/key) is shared across all roles, and
 /// `VB_REMOTE_SCRATCH_ROOT` is an absolute path visible from BOTH the GUI
-/// and daemon hosts so they can exchange files without round-tripping
-/// through the local box.
+/// and daemon hosts so they can exchange files without round-tripping.
 #[derive(Debug, Clone, Default)]
 pub struct RemoteRoles {
     pub gui_host: Option<String>,
@@ -239,13 +235,9 @@ impl std::fmt::Debug for Config {
 /// resolved against the parsed result — a `Config` has ~36 fields and none of
 /// them may touch the disk.
 ///
-/// Precedence, highest first (RFC #83):
-///
-/// 1. `<KEY>_<PROFILE>` environment variable
-/// 2. `<KEY>` environment variable
-/// 3. `config.toml` `[profile.<PROFILE>]` section
-/// 4. `config.toml` global section
-/// 5. the caller's default
+/// Precedence, highest first (RFC #83): `<KEY>_<PROFILE>` env, `<KEY>` env,
+/// `config.toml` `[profile.<PROFILE>]`, `config.toml` global, then the
+/// caller's default.
 ///
 /// A value that is **set but unparseable** is an error rather than a silent
 /// fall back to the default: asking for a 45 second timeout must not quietly
@@ -259,8 +251,8 @@ struct Layers<'a> {
 ///
 /// Used by [`Config::build_report`] — the heart of `vcli config check` —
 /// so a user can ask "why did this 30-second timeout become 120?" and get an
-/// answer that names the actual env var, the exact `[profile.<name>]` section
-/// or the defaulting code path.
+/// answer naming the actual env var, the `[profile.<name>]` section or the
+/// defaulting code path.
 /// How a [`ConfigSource::Default`] value was derived.
 ///
 /// `Hardcoded` values are compile-time constants (e.g. `timeout = 30`).
@@ -506,9 +498,8 @@ fn report_allow_cross_user_daemon(cfg: &Config) -> String {
 ///
 /// The legacy report path reads values as plain strings from env/file and
 /// never builds a `&Config`, so it cannot call the `display:` functions
-/// (which take `&Config`). This helper mirrors the policy of those functions
-/// without requiring a full `Config`: sensitive fields are replaced with
-/// `"***set***"` when non-empty, everything else is returned unchanged.
+/// (which take `&Config`). This helper mirrors their policy without a full
+/// `Config`: sensitive fields become `"***set***"` when non-empty.
 ///
 /// Keys covered here MUST stay in sync with the `display:` functions in
 /// [`KEY_SPECS`] that mask values — currently [`report_transport_daemon_token`]
@@ -614,6 +605,23 @@ const KEY_SPECS: &[KeySpec] = &[
     KeySpec { key: "VB_TRANSPORT_DAEMON_TOKEN", default: "",       display: report_transport_daemon_token, validate: v_text },
     KeySpec { key: "VB_ALLOW_CROSS_USER_DAEMON", default: "false", display: report_allow_cross_user_daemon, validate: v_truthy },
 ];
+
+/// The environment variables a target selection silently overrides.
+///
+/// A target replaces the whole config, so every `VB_*` variable in the
+/// environment is dropped — including the ones the target does not define
+/// (those fall back to the built-in default, not to the environment).
+pub fn overridden_env_vars() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = KEY_SPECS
+        .iter()
+        .map(|spec| spec.key)
+        .filter(|key| env::var_os(key).is_some_and(|v| !v.is_empty()))
+        .collect();
+    if env::var_os("VB_PROFILE").is_some_and(|v| !v.is_empty()) {
+        names.push("VB_PROFILE");
+    }
+    names
+}
 
 /// Build the report from a `TargetConfig`.
 ///
@@ -1154,15 +1162,11 @@ impl Config {
     ///
     /// This function never returns `Err` — resolution failures are captured as
     /// [`ConfigDiagnostic`] entries with `level = "error"` and `valid = false`
-    /// so `vcli config check --format json` always produces a valid document
-    /// (with a non-zero exit code driven by the caller).
-    ///
+    /// so `vcli config check --format json` always produces a valid document.
     /// `pre_check` carries an earlier selection error (e.g. active_target not
-    /// found, corrupt targets.yaml) WITHOUT aborting the report. When
-    /// `Err`, the report is marked `valid = false` and carries an
-    /// `ILLEGAL_CONFIG` diagnostic describing the selection failure. The rest
-    /// of the report is still generated so the user sees BOTH the selection
-    /// problem and whatever config could be read.
+    /// found, corrupt targets.yaml) WITHOUT aborting the report: the report is
+    /// marked `valid = false` and carries an `ILLEGAL_CONFIG` diagnostic, so
+    /// the user sees BOTH the selection problem and whatever config was read.
     pub fn build_report(
         profile: Option<&str>,
         pre_check: std::result::Result<(), &VirtuosoError>,
@@ -1656,6 +1660,14 @@ remote_host = "eda-prod"
             "expected parse warning, got: {:?}",
             report.warnings
         );
+    }
+
+    #[test]
+    #[serial]
+    fn overridden_env_vars_lists_only_the_set_keys() {
+        let _env = EnvGuard::new(&["VB_PORT"]);
+        std::env::set_var("VB_PORT", "12345");
+        assert!(overridden_env_vars().contains(&"VB_PORT"));
     }
 
     #[test]
