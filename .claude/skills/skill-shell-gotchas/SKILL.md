@@ -123,17 +123,26 @@ be found via bare name.
 Always pass the **absolute path** to the binary. Resolve it at load time:
 
 ```skill
-; Priority resolution (highest to lowest):
-; 1. RB_DAEMON_PATH env var (user override)
-; 2. Known absolute install locations (isFile check)
-RBDPath = let((fromEnv cargoPath)
-    fromEnv = getShellEnvVar("RB_DAEMON_PATH")
-    if(fromEnv then
-        fromEnv
-    else
-        cargoPath = strcat(getShellEnvVar("HOME") "/.cargo/bin/virtuoso-daemon")
-        if(isFile(cargoPath) then cargoPath else "")
+; Priority resolution (highest to lowest). The implementation to copy lives in
+; RBResolveDaemonPath() in resources/ramic_bridge.il:
+; 1. deploy path (the __DAEMON_PATH__ token install.sh / `vcli tunnel start`
+;    substitutes with an absolute path)
+; 2. RB_DAEMON_PATH env var (user override)
+; 3. /opt/virtuoso-cli/bin, /usr/local/bin, ~/.local/bin
+; 4. ~/.cargo/bin (cargo install path)
+;
+; Every candidate is checked with isFile() — never with sh("which ...").
+RBDPath = let((cand result)
+    result = ""
+    foreach(cand list(
+        getShellEnvVar("RB_DAEMON_PATH")
+        "/opt/virtuoso-cli/bin/virtuoso-daemon"
+        "/usr/local/bin/virtuoso-daemon"
+        strcat(getShellEnvVar("HOME") "/.local/bin/virtuoso-daemon")
+        strcat(getShellEnvVar("HOME") "/.cargo/bin/virtuoso-daemon")
     )
+        when(result == "" && cand && isFile(cand) result = cand))
+    result
 )
 ```
 

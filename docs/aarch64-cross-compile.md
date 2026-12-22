@@ -106,8 +106,9 @@ cd /usr/aarch64-linux-gnu/sys-root/usr/lib/aarch64-linux-gnu/
 
 | Target | Status | Binary | Size | Built |
 |---|---|---|---|---|
-| `x86_64-unknown-linux-gnu` | ✅ shipped | `resources/daemons/virtuoso-daemon-x86_64` | 402 KB | v0.4.0-alpha.7 |
-| `aarch64-unknown-linux-gnu` | ✅ shipped | `resources/daemons/virtuoso-daemon-aarch64` | 398 KB | v0.4.0-alpha.7 |
+| `x86_64-unknown-linux-gnu` | ✅ shipped | `resources/daemons/virtuoso-daemon-x86_64` | 535 KB | v1.3.9 |
+| `aarch64-unknown-linux-gnu` | ✅ shipped | `resources/daemons/virtuoso-daemon-aarch64` | 473 KB | v1.3.9 |
 
-Both binaries print `VERSION:0.4.0-alpha.7` on stderr when run on a matching
-host.
+Both binaries print `VERSION:1.3.9` on stderr when run on a matching host; the
+`bundled-daemons` job in `ci.yml` compares that string against the crate
+version, so a stale binary fails the build.
