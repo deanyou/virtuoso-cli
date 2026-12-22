@@ -301,6 +301,9 @@ fn home_targets_yaml_cannot_redirect_the_mock_bridge() {
     .unwrap();
     let out = bridge.run("admin", &["skill", "exec", "1+1"]);
     assert_success(&out);
-    let sent = bridge.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+    let sent = bridge
+        .requests
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
     assert!(sent.contains("1+1"), "{sent}");
 }
