@@ -92,6 +92,11 @@ struct Cli {
     /// Overrides --profile and environment variables when specified.
     #[arg(long, global = true)]
     target: Option<String>,
+
+    /// Ignore the ambient target layer: no VB_TARGET, no active_target from
+    /// ~/.vcli/targets.yaml. Resolve from the environment only.
+    #[arg(long, global = true)]
+    no_target: bool,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -788,8 +793,7 @@ enum CellCmd {
     /// checks every shape's bBox for grid drift, and detects decorative
     /// supply rail tails (path/wire on annotate layer touching VDD*/VSS*).
     ///
-    /// Returns structured JSON. Exits non-zero only when off_grid > 0
-    /// (real coordinate drift that breaks readback).
+    /// Exits non-zero only when off_grid > 0 (real coordinate drift).
     VerifyNative {
         /// Library name
         #[arg(long)]
@@ -2918,17 +2922,43 @@ fn dispatch_rpc(
     }
 }
 
+/// Tell the user which environment variables the target layer replaced.
+///
+/// A target replaces the whole config, so the `VB_*` variables in the
+/// environment are dropped without a word — `config check` reports the
+/// effective values but not that the environment was ignored.
+fn warn_target_overrides(target: &str, escape_hint: bool) {
+    let overridden = crate::config::overridden_env_vars();
+    if overridden.is_empty() {
+        return;
+    }
+    let hint = if escape_hint {
+        "; use --no-target to ignore the target layer"
+    } else {
+        ""
+    };
+    eprintln!(
+        "note: target '{target}' replaces the environment's {}{hint}",
+        overridden.join(", ")
+    );
+}
+
 fn main() {
     let cli = Cli::parse();
 
-    use crate::target::resolve::{resolve_from_selection, resolve_selection, Selection};
+    use crate::target::resolve::{resolve_from_selection, resolve_selection_with, Selection};
     let needs_config = !matches!(
         &cli.command,
         Commands::Target(_) | Commands::Profile(_) | Commands::Init { .. }
     );
     let mut pre_check: Option<error::VirtuosoError> = None;
     let ctx: Option<crate::context::CommandContext> = if needs_config {
-        let selection = match resolve_selection(cli.target.as_deref(), cli.profile.as_deref()) {
+        let no_target = crate::target::resolve::no_target_requested(cli.no_target);
+        let selection = match resolve_selection_with(
+            cli.target.as_deref(),
+            cli.profile.as_deref(),
+            no_target,
+        ) {
             Ok(s) => Some(s),
             Err(e) => {
                 if matches!(cli.command, Commands::Config(_)) {
@@ -2944,12 +2974,16 @@ fn main() {
         if let Some(selection) = selection {
             match &selection {
                 Selection::CliTarget(name) => {
+                    warn_target_overrides(name, false);
                     std::env::set_var("VB_TARGET", name);
                 }
                 Selection::ActiveTarget(name) => {
+                    warn_target_overrides(name, true);
                     std::env::set_var("VB_TARGET", name);
                 }
-                Selection::EnvTarget(_) => {}
+                Selection::EnvTarget(name) => {
+                    warn_target_overrides(name, true);
+                }
                 Selection::CliProfile(profile) => {
                     std::env::remove_var("VB_TARGET");
                     std::env::set_var("VB_PROFILE", profile);
