@@ -10,9 +10,7 @@ use std::sync::Mutex;
 use virtuoso_cli::client::bridge::{remote_scratch_root, resolve_client_id, sanitize_client_id};
 use virtuoso_cli::models::SessionInfo;
 
-// ----------------------------------------------------------------------------
-// sanitize_client_id
-// ----------------------------------------------------------------------------
+// ---- sanitize_client_id ----
 
 #[test]
 fn sanitize_passes_alnum_dash_underscore_dot() {
@@ -41,9 +39,7 @@ fn sanitize_preserves_leading_dots_and_dashes() {
     assert_eq!(sanitize_client_id("-dash-prefix"), "-dash-prefix");
 }
 
-// ----------------------------------------------------------------------------
-// resolve_client_id + remote_scratch_root (with env-var precedence)
-// ----------------------------------------------------------------------------
+// ---- resolve_client_id + remote_scratch_root (with env-var precedence) ----
 
 /// This binary's env lock. Integration tests run in their own process (env is
 /// not shared with the lib/unit-test binaries), so a lock local to this file is
@@ -118,9 +114,7 @@ fn client_id_no_env_falls_back_to_default() {
     clear_client_id_env();
 }
 
-// ----------------------------------------------------------------------------
-// SessionInfo JSON round-trip with the new optional daemon_user field
-// ----------------------------------------------------------------------------
+// ---- SessionInfo JSON round-trip with the new optional daemon_user field ----
 
 #[test]
 fn session_info_serializes_without_daemon_user_when_none() {
@@ -192,9 +186,7 @@ fn session_info_deserializes_new_json_with_daemon_user() {
     assert_eq!(s.daemon_user.as_deref(), Some("bob"));
 }
 
-// ----------------------------------------------------------------------------
-// save_to_session_file (M3: Rust-side write-back of daemon_user)
-// ----------------------------------------------------------------------------
+// ---- save_to_session_file (M3: Rust-side write-back of daemon_user) ----
 
 #[test]
 fn save_to_session_file_writes_to_sessions_dir() {
@@ -239,17 +231,12 @@ fn save_to_session_file_writes_to_sessions_dir() {
     }
 }
 
-// ----------------------------------------------------------------------------
-// ipcIsProcessRunning() no-arg regression (M1)
-// ----------------------------------------------------------------------------
+// ---- ipcIsProcessRunning() no-arg regression (M1) ----
 //
 // Background: ipcIsProcessRunning() with no process-handle argument returns
-// nil on a live daemon, which caused vcli ping / util.ping to spuriously
-// fail. We switched the liveness probe to `plus(1 1)` (a no-op SKILL
-// expression that always returns a non-nil integer on a responsive daemon).
-//
-// These tests pin the implementation so a future refactor can't silently
-// reintroduce the broken call.
+// nil on a live daemon, which made vcli ping / util.ping spuriously fail.
+// The liveness probe is now `plus(1 1)` (always non-nil on a responsive
+// daemon); these tests pin it so a refactor cannot bring the other call back.
 
 #[test]
 fn bridge_ping_uses_plus_one_one_not_ipc_is_process_running() {
@@ -315,11 +302,9 @@ fn daemon_alive_uses_plus_one_one() {
     );
 }
 
-// ----------------------------------------------------------------------------
-// ensure_remote_dir local-mode dir creation (regression: was a no-op in local
-// mode, causing load_il to fail with "No such file or directory" when the
-// per-client scratch dir did not exist yet).
-// ----------------------------------------------------------------------------
+// ---- ensure_remote_dir local-mode dir creation (regression: was a no-op in local mode, causing
+// load_il to fail with "No such file or directory" when the per-client scratch dir did not exist
+// yet). ----
 
 #[test]
 fn ensure_remote_dir_local_mode_creates_dir() {
@@ -368,9 +353,7 @@ fn save_to_session_file_swallows_io_errors() {
     }
 }
 
-// ----------------------------------------------------------------------------
-// ramic_bridge.il recovery-hint strings (regression check)
-// ----------------------------------------------------------------------------
+// ---- ramic_bridge.il recovery-hint strings (regression check) ----
 
 #[test]
 fn ramic_bridge_recovery_hint_strings_present() {
@@ -405,9 +388,7 @@ fn ramic_bridge_recovery_hint_strings_present() {
     );
 }
 
-// ----------------------------------------------------------------------------
-// daemon_version field on SessionInfo (version-unification feature)
-// ----------------------------------------------------------------------------
+// ---- daemon_version field on SessionInfo (version-unification feature) ----
 
 #[test]
 fn session_info_serializes_without_daemon_version_when_none() {
@@ -481,9 +462,7 @@ fn session_info_deserializes_new_json_with_daemon_version() {
     assert_eq!(s.daemon_version.as_deref(), Some("0.4.0-alpha.5"));
 }
 
-// ----------------------------------------------------------------------------
-// ramic_bridge.il version stamp (regression check)
-// ----------------------------------------------------------------------------
+// ---- ramic_bridge.il version stamp (regression check) ----
 
 #[test]
 fn ramic_bridge_has_rb_version_stamp() {
@@ -609,14 +588,12 @@ fn log_root_respects_vb_log_dir_env_override() {
 
 // ─── end-to-end migration coverage: runtime_paths + downstream consumer ───────
 
-/// End-to-end: writing a session file under a `VB_CACHE_DIR` override
-/// and reading it back via the **public** `SessionInfo::load` API must
-/// succeed. This verifies the full create-on-disk + read-back path is
-/// consistent with the env override — i.e. the rest of the codebase,
-/// which calls `SessionInfo::load`, transparently picks up the new path
-/// resolution. (The internal `SessionInfo::sessions_dir()` is
-/// `pub(crate)` and not callable from integration tests; this round-trip
-/// is the integration-level proof that the wiring is correct.)
+/// End-to-end: writing a session file under a `VB_CACHE_DIR` override and
+/// reading it back via the **public** `SessionInfo::load` API must succeed:
+/// the create-on-disk + read-back path has to agree with the env override, so
+/// every caller of `SessionInfo::load` picks up the new path resolution.
+/// (`SessionInfo::sessions_dir()` is `pub(crate)`, so this round-trip is the
+/// integration-level proof that the wiring is correct.)
 #[test]
 fn session_round_trip_under_vb_cache_dir_override() {
     use virtuoso_cli::models::SessionInfo;
@@ -717,10 +694,6 @@ fn legacy_state_file_tracks_active_cache_root() {
     }
 }
 
-/// The Ready box must be drawn at most once per session. Repeated `vcli()`
-/// calls in the CIW used to print a second identical box, which made the
-/// output look like two bridges were running (they were not — both boxes
-/// carried the same session id and port).
 #[test]
 fn ramic_bridge_banner_is_idempotent() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/ramic_bridge.il");

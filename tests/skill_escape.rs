@@ -1,6 +1,6 @@
 //! Integration tests for SKILL string escaping.
 //!
-//! Tests the escape_skill_string function used to safely embed user input
+//! Tests the escape_skill_string function that safely embeds user input
 //! into SKILL expressions sent to Virtuoso.
 
 use virtuoso_cli::client::bridge::escape_skill_string;

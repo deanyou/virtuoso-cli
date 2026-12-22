@@ -23,8 +23,8 @@
   "src/transaction": 24,
   "src/transport": 2320,
   "src/tui": 83,
-  "tests": 385,
+  "tests": 361,
   "tests/docs": 2
  },
- "markers": 105
+ "markers": 103
 }

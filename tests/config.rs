@@ -2,15 +2,14 @@
 //!
 //! Isolation contract: `Config::from_env_with_profile()` reads the process
 //! environment and honours the ambient `VB_TARGET` bridge (which can jump the
-//! parse into a target file). There is no `.env` lookup any more (RFC #83), so
-//! the only way a value reaches the parser is an exported variable — a test
-//! that must see a specific value sets that var explicitly first, using
-//! [`EnvGuard`] so the original value is restored on drop (RAII).
+//! parse into a target file). With no `.env` lookup (RFC #83), a value reaches
+//! the parser only through an exported variable — a test that must see a
+//! specific value sets it explicitly first, via [`EnvGuard`], which restores
+//! the original value on drop (RAII).
 //!
-//! Every env-reading/writing test is `#[serial]`: mutating the process
-//! environment is shared state, so these tests must never run concurrently
-//! with each other, and each must shield every variable its assertion depends
-//! on — the mechanism is shared, not per-test.
+//! Every env-reading/writing test is `#[serial]`: the process environment is
+//! shared state, so these tests must never run concurrently with each other,
+//! and each must shield every variable its assertion depends on.
 
 /// RAII guard that sets an env var for the scope of the test and restores the
 /// original value (or removes it if it was absent) on drop.
@@ -112,9 +111,9 @@ fn test_config_timeout_default_isolated() {
 }
 
 /// An explicit ambient `VB_TIMEOUT` overrides the default. `45` differs from
-/// the default (30) and from the value this machine used to keep in `~/.env`,
+/// the default (30) and from the value this machine kept in `~/.env`,
 /// so a pass proves the process env var wins. `VB_TARGET` is shielded and the
-/// config file source is isolated so the parse stays on the legacy path.
+/// config file source is isolated so the parse stays on the env-only path.
 #[serial_test::serial]
 #[test]
 fn test_config_timeout_env_override_wins() {
