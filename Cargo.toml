@@ -16,6 +16,7 @@ exclude = [
     ".evoontology/",
     ".pensieve/",
     ".ua/",
+    ".ua/.trash-*/",
     ".workbuddy/",
     ".trash-*/",
     "plots/",
@@ -24,6 +25,9 @@ exclude = [
     "process_data/",
     "SKILL-TREE-SYNC-REPORT.md",
     "CLAUDE.md",
+    "cds.lib",
+    "input.log",
+    "libManager.log.cdslck",
 ]
 
 [[bin]]
