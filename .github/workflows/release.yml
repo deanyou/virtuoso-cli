@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/pinned-rust
       - uses: Swatinem/rust-cache@v2
 
       - name: Build vcli and vtui against a glibc 2.34 sysroot
@@ -49,7 +49,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/pinned-rust
       - uses: Swatinem/rust-cache@v2
 
       - name: Package the statically linked daemon
@@ -75,7 +75,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/pinned-rust
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release binaries
@@ -103,7 +103,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/pinned-rust
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release binaries
@@ -197,7 +197,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/pinned-rust
       - uses: Swatinem/rust-cache@v2
 
       - name: Publish

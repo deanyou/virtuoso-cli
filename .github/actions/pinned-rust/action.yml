@@ -1,0 +1,26 @@
+name: Pinned Rust toolchain
+description: Install the Rust toolchain declared in rust-toolchain.toml
+inputs:
+  components:
+    description: Extra rustup components to install on top of rust-toolchain.toml
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Read channel from rust-toolchain.toml
+      id: channel
+      shell: bash
+      run: |
+        set -euo pipefail
+        channel=$(awk -F '"' '/^channel[[:space:]]*=/{print $2; exit}' rust-toolchain.toml)
+        if [ -z "${channel}" ]; then
+          echo "rust-toolchain.toml is missing a channel" >&2
+          exit 1
+        fi
+        echo "channel=${channel}" >> "$GITHUB_OUTPUT"
+        echo "Installing Rust ${channel} from rust-toolchain.toml"
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        toolchain: ${{ steps.channel.outputs.channel }}
+        components: ${{ inputs.components }}
