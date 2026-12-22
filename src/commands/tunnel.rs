@@ -124,19 +124,39 @@ fn discover_live_session(ctx: &CommandContext, client: &SSHClient) -> Result<Ses
     Ok(live)
 }
 
+/// Pick the local side of an attached forward.
+///
+/// `ssh -L` binds the *local* side, so the remote bridge port is only usable
+/// while it is free: a second attach on the same host — another profile, or
+/// the same one whose state file went missing — would collide with the tunnel
+/// already listening ("address already in use"). Otherwise an ephemeral port
+/// is taken, and the choice is reported to the caller.
+fn pick_local_port(preferred: u16) -> u16 {
+    if preferred != 0 && local_port_is_free(preferred) {
+        return preferred;
+    }
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
+        .unwrap_or(preferred)
+}
+
+/// Whether a local TCP port can still be bound.
+fn local_port_is_free(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
 /// Connect to a Virtuoso daemon that already exists on the remote host.
 ///
-/// This is the non-destructive counterpart to [`start`]: instead of deploying
-/// a fresh daemon + bridge.il via `tunnel start`, `tunnel attach` discovers
-/// an existing daemon (written by `bridge.il` to
-/// `~/.cache/virtuoso_bridge/sessions/*.json`), verifies its TCP listener,
-/// and opens a single-port SSH tunnel to it.
+/// The non-destructive counterpart to [`start`]: instead of deploying a fresh
+/// daemon + bridge.il, `tunnel attach` discovers an existing daemon (written
+/// by `bridge.il` to `~/.cache/virtuoso_bridge/sessions/*.json`), verifies
+/// its TCP listener, and opens a single-port SSH tunnel to it.
 ///
-/// The remote daemon is **not** touched — it belongs to Virtuoso and must
-/// outlive this command. To drop the local side of the connection, run
-/// `tunnel detach` (which kills the tunnel SSH process and clears state).
-///
-/// Returns `Err(NotFound)` if no live daemon can be discovered.
+/// The remote daemon is **not** touched — it belongs to Virtuoso. `tunnel
+/// detach` drops the local side. Returns `Err(NotFound)` when no live
+/// daemon can be discovered.
 pub fn attach(ctx: &CommandContext, dry_run: bool) -> Result<Value> {
     let cfg = ctx.config();
 
@@ -171,7 +191,7 @@ pub fn attach(ctx: &CommandContext, dry_run: bool) -> Result<Value> {
         }));
     }
 
-    let local_port = live.port;
+    let local_port = pick_local_port(live.port);
     client.open_tunnel(local_port, live.port)?;
 
     let now_ms = std::time::SystemTime::now()
@@ -1043,6 +1063,25 @@ mod backend_diagnostics_tests {
             warning.is_some(),
             "drift warning must fire when on-disk backend disagrees with config"
         );
+    }
+
+    /// A second attach must not reuse the local port the first tunnel holds.
+    #[test]
+    fn a_taken_local_port_is_not_reused() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let taken = listener.local_addr().unwrap().port();
+        let picked = pick_local_port(taken);
+        assert_ne!(picked, taken);
+        assert_ne!(picked, 0);
+    }
+
+    /// A free preferred port is kept, so the common case is unchanged.
+    #[test]
+    fn a_free_local_port_is_kept() {
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        assert_eq!(pick_local_port(port), port);
     }
 
     #[test]
