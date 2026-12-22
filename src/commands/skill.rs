@@ -252,15 +252,16 @@ fn load_finder(
     if cfg.is_remote() {
         crate::transport::backend::require_openssh(cfg)?;
         let host = cfg.remote_host.clone().unwrap_or_default();
+        let account = crate::skill_finder::account_key(cfg.remote_user.as_deref());
         let target = cfg.ssh_target();
         let ssh_key = cfg.ssh_key.as_deref();
         let cshrc = cfg.cadence_cshrc.as_deref();
 
         if refresh {
-            let _ = crate::skill_finder::clear_cache(&host);
+            let _ = crate::skill_finder::clear_cache(&host, &account);
         }
 
-        let dir = crate::skill_finder::resolve_cache(&host, &target, ssh_key, cshrc)?;
+        let dir = crate::skill_finder::resolve_cache(&host, &account, &target, ssh_key, cshrc)?;
         finder.load_query(dir, query, mode, limit, desc, suggest)?;
     } else {
         if let Some(dir) = find_skill_finder_dir(cfg)? {
@@ -493,7 +494,8 @@ pub fn sync_cache(
     let target_cshrc = cshrc.map(String::from).or(cfg.cadence_cshrc.clone());
     let target_cshrc_ref = target_cshrc.as_deref();
 
-    let old_count = crate::skill_finder::cache_file_count(&target_host);
+    let account = crate::skill_finder::account_key(cfg.remote_user.as_deref());
+    let old_count = crate::skill_finder::cache_file_count(&target_host, &account);
 
     let new_count = if verbose {
         fn print_progress(msg: &str) {
@@ -501,6 +503,7 @@ pub fn sync_cache(
         }
         crate::skill_finder::sync_from_remote(
             &target_host,
+            &account,
             &target,
             ssh_key_ref,
             target_cshrc_ref,
@@ -511,6 +514,7 @@ pub fn sync_cache(
         fn noop(_: &str) {}
         crate::skill_finder::sync_from_remote(
             &target_host,
+            &account,
             &target,
             ssh_key_ref,
             target_cshrc_ref,
@@ -519,7 +523,7 @@ pub fn sync_cache(
         .map_err(|e| VirtuosoError::Config(e.to_string()))?
     };
 
-    let cache_path = crate::skill_finder::cache_dir(&target_host)
+    let cache_path = crate::skill_finder::cache_dir(&target_host, &account)
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
 
@@ -543,9 +547,10 @@ pub fn show_cache(
         .map(String::from)
         .or(cfg.remote_host.clone())
         .unwrap_or_else(|| "default".to_string());
+    let account = crate::skill_finder::account_key(cfg.remote_user.as_deref());
 
     if clear {
-        crate::skill_finder::clear_cache(&target_host)
+        crate::skill_finder::clear_cache(&target_host, &account)
             .map_err(|e| VirtuosoError::Config(e.to_string()))?;
         return Ok(json!({
             "host": target_host,
@@ -554,7 +559,7 @@ pub fn show_cache(
         }));
     }
 
-    if let Some(info) = crate::skill_finder::cache_info(&target_host) {
+    if let Some(info) = crate::skill_finder::cache_info(&target_host, &account) {
         Ok(json!({
             "host": target_host,
             "exists": true,
