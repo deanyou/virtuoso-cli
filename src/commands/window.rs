@@ -423,26 +423,22 @@ pub fn dismiss_window_x11(
 ///
 /// Saves to --path as PNG. Requires IC23.1+ (hiGetWindowScreenDump).
 ///
-/// Two capture routes, tried in order:
+/// Two capture routes, tried in order: the SKILL route grabs the X11 **root**
+/// window (no window id needed, but it fails on X servers that refuse
+/// `XGetImage` on the root — IC26.1 reports BadMatch, which ImageMagick
+/// misreads as "missing an image filename" — and not at all once the SKILL
+/// channel is hung), and the X11 route grabs one named window by id (works on
+/// those hosts and never touches the SKILL interpreter).
 ///
-/// 1. The SKILL route grabs the X11 **root** window. It needs no window id,
-///    so it works for a caller that has none — but it fails outright on X
-///    servers that refuse `XGetImage` on the root window (observed on an
-///    IC26.1 host: `xwd -root` fails with BadMatch, and ImageMagick reports
-///    that as the misleading "missing an image filename"), and it cannot work
-///    at all once the SKILL evaluation channel is hung.
-/// 2. The X11 route grabs one named window by id. It works on those hosts,
-///    and it does not go through the SKILL interpreter, so it still works on
-///    a hung channel.
-///
-/// The second route is the fallback for *every* failure of the first — a
-/// failed grab, a timeout, a hung channel. With `--window-id` it captures
-/// that window; without one it finds a window itself through the X11 window
-/// list (matching `--pattern` when one is given). Only when both routes fail
-/// does the command report an error, and then it names both failures.
+/// The X11 route is the fallback for *every* failure of the SKILL route — a
+/// failed grab, a timeout, a hung channel, a missing Admin capability. With
+/// `--window-id` it captures that window; without one it picks a window from
+/// the X11 window list (matching `--pattern` when given). Only when both
+/// routes fail does the command report an error, naming both failures.
 ///
 /// This is the CLI entry point: the SKILL route runs raw SKILL, so it needs
-/// the Admin capability. The RPC dispatcher uses [`screenshot_unchecked`].
+/// the Admin capability; without it the X11 route answers on its own. The
+/// RPC dispatcher uses [`screenshot_unchecked`].
 pub fn screenshot(
     ctx: &crate::context::CommandContext,
     path: &str,
@@ -464,13 +460,10 @@ pub fn screenshot(
 
 /// The RPC entry point for the same capture.
 ///
-/// The RPC dispatcher has already checked the method's capability
+/// The RPC dispatcher already checked the method's capability
 /// (`permits_method` → Window), so the SKILL must not demand the Admin
-/// capability on top of that: `window.screenshot` — and with it the MCP
-/// `window_screenshot` tool — failed for every default (non-Admin) client
-/// with "raw SKILL exec is not permitted: use 'vcli rpc call' instead".
-///
-/// The body is shared with [`screenshot`]; only the SKILL route differs.
+/// capability on top of that. The body is shared with [`screenshot`]; only
+/// the SKILL route differs.
 pub fn screenshot_unchecked(
     ctx: &crate::context::CommandContext,
     path: &str,
@@ -551,9 +544,12 @@ pub(crate) enum SkillCapture {
     NoMatch,
     /// The grab failed; the message says why (timeout, hung channel, ...).
     Failed(String),
-    /// The SKILL route is not available at all — the caller lacks the
-    /// capability, or the auth check refused. The X11 route must not paper
-    /// over this one.
+    /// The SKILL route was refused because the caller lacks the raw-SKILL
+    /// capability. That route runs SKILL; the X11 route does not, so it may
+    /// still answer.
+    CapabilityDenied(String),
+    /// The SKILL route is not available at all — the auth check refused.
+    /// The X11 route must not paper over this one.
     Unavailable(VirtuosoError),
 }
 
@@ -572,19 +568,11 @@ pub(crate) trait ScreenshotBackend {
 
 /// Capture a screenshot, SKILL route first and X11 route second.
 ///
-/// The SKILL route grabs the X11 **root** window. It is the route that needs
-/// no window id, and the one that works when the caller has none — but it
-/// fails outright on X servers that refuse `XGetImage` on the root window
-/// (observed on an IC26.1 host: `xwd -root` fails with BadMatch), and it
-/// cannot work at all once the SKILL channel is hung.
-///
-/// The X11 route grabs one named window. It works on those hosts, and it
-/// does not go through the SKILL interpreter, so it still works when the
-/// channel is dead.
-///
-/// So the two are complementary, and a failure of the first is not the end of
-/// the story: the second route is tried, and only when *both* fail does the
-/// command report an error — with the reason from each route.
+/// The SKILL route grabs the X11 **root** window; the X11 route grabs one
+/// named window and never goes through the SKILL interpreter, so it still
+/// works when the channel is dead. A failure of the first is not the end of
+/// the story — the second route is tried, and only when *both* fail does the
+/// command report an error, with the reason from each route.
 fn screenshot_via_backend(
     backend: &mut dyn ScreenshotBackend,
     skill: &str,
@@ -603,6 +591,7 @@ fn screenshot_via_backend(
         }
         SkillCapture::NoMatch => ("no-match".to_string(), true),
         SkillCapture::Failed(msg) => (msg, false),
+        SkillCapture::CapabilityDenied(msg) => (msg, false),
         SkillCapture::Unavailable(e) => return Err(e),
     };
 
@@ -743,7 +732,7 @@ impl<'a> LiveScreenshotBackend<'a> {
 impl ScreenshotBackend for LiveScreenshotBackend<'_> {
     fn skill_capture(&mut self, skill: &str) -> SkillCapture {
         if let Some(reason) = self.client.check_capability(skill) {
-            return SkillCapture::Unavailable(VirtuosoError::Execution(reason));
+            return SkillCapture::CapabilityDenied(reason);
         }
         match execute_screenshot_skill(self.client, skill, self.route) {
             Ok(r) => {
@@ -1212,6 +1201,20 @@ mod screenshot_fallback_tests {
             }
         }
 
+        /// A backend whose SKILL route was refused for lack of a capability.
+        fn capability_denied(reason: &str) -> Self {
+            Self {
+                skill: SkillCapture::CapabilityDenied(reason.to_string()),
+                windows: vec![X11Candidate {
+                    window_id: "0x1400010".into(),
+                    title: "Schematic Editor — amp".into(),
+                }],
+                captured: Vec::new(),
+                capture_error: None,
+                list_error: None,
+            }
+        }
+
         fn capturing(skill: SkillCapture) -> Self {
             Self {
                 skill,
@@ -1229,8 +1232,10 @@ mod screenshot_fallback_tests {
                 SkillCapture::Captured => SkillCapture::Captured,
                 SkillCapture::NoMatch => SkillCapture::NoMatch,
                 SkillCapture::Failed(m) => SkillCapture::Failed(m.clone()),
+                SkillCapture::CapabilityDenied(m) => SkillCapture::CapabilityDenied(m.clone()),
                 SkillCapture::Unavailable(e) => SkillCapture::Unavailable(match e {
                     VirtuosoError::Execution(m) => VirtuosoError::Execution(m.clone()),
+                    VirtuosoError::Auth(m) => VirtuosoError::Auth(m.clone()),
                     other => {
                         let _ = other;
                         VirtuosoError::Execution("unavailable".into())
@@ -1342,17 +1347,31 @@ mod screenshot_fallback_tests {
         assert!(backend.captured.is_empty(), "X11 must not be touched");
     }
 
-    /// A missing capability is a permission decision, not a capture failure:
-    /// the X11 route must not quietly answer a request the caller was not
-    /// allowed to make.
+    /// The default capability set has no Admin, so the SKILL route is
+    /// refused. The X11 route runs no SKILL and may still answer.
     #[test]
-    fn a_missing_capability_is_not_papered_over_by_the_x11_route() {
-        let mut backend = FakeBackend::capturing(SkillCapture::Unavailable(
-            VirtuosoError::Execution("raw SKILL exec is not permitted".into()),
-        ));
+    fn a_missing_raw_skill_capability_falls_back_to_x11() {
+        let mut backend = FakeBackend::capability_denied("raw SKILL exec is not permitted");
+        let out = screenshot_via_backend(&mut backend, "skill", "/tmp/a.png", None, None)
+            .expect("the X11 route must still capture");
+        assert_eq!(out["capture"], json!("x11"));
+        assert!(out["skill_error"]
+            .as_str()
+            .unwrap()
+            .contains("raw SKILL exec is not permitted"));
+        assert_eq!(backend.captured, vec!["0x1400010".to_string()]);
+    }
+
+    /// A rejected credential is still a hard error: the X11 route must not
+    /// paper over a refused auth.
+    #[test]
+    fn a_refused_auth_is_not_papered_over_by_the_x11_route() {
+        let mut backend = FakeBackend::capturing(SkillCapture::Unavailable(VirtuosoError::Auth(
+            "api key rejected".into(),
+        )));
         let err = screenshot_via_backend(&mut backend, "skill", "/tmp/a.png", None, None)
-            .expect_err("the permission error must surface");
-        assert!(err.to_string().contains("raw SKILL exec is not permitted"));
+            .expect_err("the auth error must surface");
+        assert!(err.to_string().contains("api key rejected"));
         assert!(backend.captured.is_empty(), "X11 must not be touched");
     }
 
