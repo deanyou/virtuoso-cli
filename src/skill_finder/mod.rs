@@ -6,11 +6,8 @@
 //! use virtuoso_cli::skill_finder::{SKILLFinder, SearchMode};
 //!
 //! let mut finder = SKILLFinder::new();
-//! // Load from a local directory (requires Cadence installation)
 //! if let Ok(()) = finder.load("/path/to/doc/finder/SKILL") {
-//!     // Search
-//!     let results = finder.search("dbOpen", SearchMode::Prefix, 10);
-//!     for entry in results {
+//!     for entry in finder.search("dbOpen", SearchMode::Prefix, 10) {
 //!         println!("{}", entry.format());
 //!     }
 //! }
@@ -19,7 +16,7 @@
 //! # Remote Cache
 //!
 //! For SSH remote scenarios, the SKILL Finder database is cached locally:
-//! - Cache path: `~/.cache/virtuoso_bridge/skill_finder/<host>/`
+//! - Cache path: `~/.cache/virtuoso_bridge/skill_finder/<host>/<account>/`
 //! - Use `sync_from_remote()` to download, or `load_or_sync()` for lazy sync
 //! - Use `--refresh` flag to force refresh the cache
 
@@ -325,22 +322,37 @@ impl SKILLFinder {
 // Cache Management
 // =============================================================================
 
-/// Get the cache directory for a host.
-/// Returns: `~/.cache/virtuoso_bridge/skill_finder/<host>/`
-pub fn cache_dir(host: &str) -> Option<PathBuf> {
-    Some(crate::runtime_paths::cache_subdir(&["skill_finder", host]))
+/// Get the cache directory for a host and remote account.
+/// Returns: `~/.cache/virtuoso_bridge/skill_finder/<host>/<account>/`
+///
+/// Keyed by account too: the `.fnd` libraries live under the remote
+/// account's home, so two users on one host have different indexes.
+pub fn cache_dir(host: &str, account: &str) -> Option<PathBuf> {
+    Some(crate::runtime_paths::cache_subdir(&[
+        "skill_finder",
+        host,
+        account,
+    ]))
+}
+
+/// The cache key for the remote account.
+pub fn account_key(remote_user: Option<&str>) -> String {
+    match remote_user {
+        Some(user) if !user.trim().is_empty() => user.trim().to_string(),
+        _ => "default".to_string(),
+    }
 }
 
 /// Check if cache exists for a host
-pub fn cache_exists(host: &str) -> bool {
-    cache_dir(host)
+pub fn cache_exists(host: &str, account: &str) -> bool {
+    cache_dir(host, account)
         .map(|d| d.exists() && d.is_dir())
         .unwrap_or(false)
 }
 
 /// Get the number of cached files for a host
-pub fn cache_file_count(host: &str) -> usize {
-    cache_dir(host)
+pub fn cache_file_count(host: &str, account: &str) -> usize {
+    cache_dir(host, account)
         .and_then(|d| std::fs::read_dir(d).ok())
         .map(|entries| {
             entries
@@ -359,6 +371,7 @@ pub fn cache_file_count(host: &str) -> usize {
 /// # Arguments
 ///
 /// * `host` - Remote hostname
+/// * `account` - Remote account key (the cache namespace)
 /// * `ssh_target` - SSH target string (e.g., "user@host" or "host")
 /// * `cadence_cshrc` - Path to Cadence cshrc file (for loading environment)
 /// * `progress` - Optional callback for progress updates
@@ -368,6 +381,7 @@ pub fn cache_file_count(host: &str) -> usize {
 /// Number of files synced, or error
 pub fn sync_from_remote<F>(
     host: &str,
+    account: &str,
     ssh_target: &str,
     ssh_key: Option<&str>,
     cadence_cshrc: Option<&str>,
@@ -376,7 +390,7 @@ pub fn sync_from_remote<F>(
 where
     F: Fn(&str) + Copy,
 {
-    let cache = cache_dir(host).ok_or_else(|| {
+    let cache = cache_dir(host, account).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "Could not determine cache directory",
@@ -384,6 +398,17 @@ where
     })?;
 
     std::fs::create_dir_all(&cache)?;
+
+    // The pre-account layout put the .fnd files straight into the host dir.
+    let legacy = crate::runtime_paths::cache_subdir(&["skill_finder", host]);
+    if let Ok(entries) = std::fs::read_dir(&legacy) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().is_some_and(|e| e == "fnd") {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
 
     let remote_dirs = find_remote_skill_finder_dirs(ssh_target, ssh_key, cadence_cshrc)?;
 
@@ -641,35 +666,44 @@ fn find_remote_skill_finder_dirs(
 pub fn load_or_sync(
     finder: &mut SKILLFinder,
     host: &str,
+    account: &str,
     ssh_target: &str,
     ssh_key: Option<&str>,
     cadence_cshrc: Option<&str>,
 ) -> std::io::Result<PathBuf> {
-    let cache = resolve_cache(host, ssh_target, ssh_key, cadence_cshrc)?;
+    let cache = resolve_cache(host, account, ssh_target, ssh_key, cadence_cshrc)?;
     finder.load(&cache)?;
     Ok(cache)
 }
 
 pub(crate) fn resolve_cache(
     host: &str,
+    account: &str,
     ssh_target: &str,
     ssh_key: Option<&str>,
     cadence_cshrc: Option<&str>,
 ) -> std::io::Result<PathBuf> {
-    if let Some(cache) = cache_dir(host) {
-        if cache.exists() && cache_file_count(host) > 0 {
+    if let Some(cache) = cache_dir(host, account) {
+        if cache.exists() && cache_file_count(host, account) > 0 {
             return Ok(cache);
         }
     }
-    sync_from_remote(host, ssh_target, ssh_key, cadence_cshrc, Some(|_: &str| ()))?;
-    cache_dir(host).ok_or_else(|| {
+    sync_from_remote(
+        host,
+        account,
+        ssh_target,
+        ssh_key,
+        cadence_cshrc,
+        Some(|_: &str| ()),
+    )?;
+    cache_dir(host, account).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, "Cache directory not found")
     })
 }
 
 /// Clear cache for a host
-pub fn clear_cache(host: &str) -> std::io::Result<()> {
-    if let Some(cache) = cache_dir(host) {
+pub fn clear_cache(host: &str, account: &str) -> std::io::Result<()> {
+    if let Some(cache) = cache_dir(host, account) {
         if cache.exists() {
             std::fs::remove_dir_all(&cache)?;
         }
@@ -678,8 +712,8 @@ pub fn clear_cache(host: &str) -> std::io::Result<()> {
 }
 
 /// Get cache info for a host
-pub fn cache_info(host: &str) -> Option<CacheInfo> {
-    let cache = cache_dir(host)?;
+pub fn cache_info(host: &str, account: &str) -> Option<CacheInfo> {
+    let cache = cache_dir(host, account)?;
     if !cache.exists() {
         return None;
     }
@@ -890,21 +924,29 @@ mod tests {
 
     #[test]
     fn test_cache_dir_contains_host() {
-        let cache = cache_dir("eda-server");
+        let cache = cache_dir("eda-server", "dean");
         assert!(cache.is_some());
         let path = cache.unwrap();
         assert!(path.to_string_lossy().contains("eda-server"));
+        assert!(path.to_string_lossy().contains("dean"));
         assert!(path.to_string_lossy().contains("skill_finder"));
     }
 
     #[test]
+    fn test_cache_dir_separates_accounts() {
+        let a = cache_dir("eda-server", "dean").unwrap();
+        let b = cache_dir("eda-server", "guest").unwrap();
+        assert_ne!(a, b);
+    }
+
+    #[test]
     fn test_cache_exists_nonexistent() {
-        assert!(!cache_exists("nonexistent-host-xyz-12345"));
+        assert!(!cache_exists("nonexistent-host-xyz-12345", "dean"));
     }
 
     #[test]
     fn test_cache_info_nonexistent() {
-        assert!(cache_info("nonexistent-host-xyz-12345").is_none());
+        assert!(cache_info("nonexistent-host-xyz-12345", "dean").is_none());
     }
 
     // ========================================================================
