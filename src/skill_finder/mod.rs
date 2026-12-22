@@ -947,7 +947,7 @@ mod tests {
 
     #[test]
     fn test_cache_info_nonexistent() {
-        assert!(cache_info("nonexistent-host-xyz-12345").is_none());
+        assert!(cache_info("nonexistent-host-xyz-12345", "dean").is_none());
     }
 
     // ========================================================================

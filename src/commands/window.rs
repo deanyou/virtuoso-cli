@@ -1366,9 +1366,9 @@ mod screenshot_fallback_tests {
     /// paper over a refused auth.
     #[test]
     fn a_refused_auth_is_not_papered_over_by_the_x11_route() {
-        let mut backend = FakeBackend::capturing(SkillCapture::Unavailable(
-            VirtuosoError::Auth("api key rejected".into()),
-        ));
+        let mut backend = FakeBackend::capturing(SkillCapture::Unavailable(VirtuosoError::Auth(
+            "api key rejected".into(),
+        )));
         let err = screenshot_via_backend(&mut backend, "skill", "/tmp/a.png", None, None)
             .expect_err("the auth error must surface");
         assert!(err.to_string().contains("api key rejected"));
