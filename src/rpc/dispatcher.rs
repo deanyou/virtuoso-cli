@@ -2331,22 +2331,20 @@ mod tests {
         let saved = std::env::var_os("VB_SKILL_FINDER_DIR");
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("VB_SKILL_FINDER_DIR", dir.path());
-        let cfg = crate::config::Config::from_target(&crate::target::TargetConfig::default(), "local").unwrap();
+        let target = crate::target::TargetConfig::default();
+        let cfg = crate::config::Config::from_target(&target, "local").unwrap();
         let ctx = crate::context::CommandContext::new(cfg, None).unwrap();
         let dispatcher = RpcDispatcher::new(ctx);
         let client = crate::client::bridge::VirtuosoClient::new("127.0.0.1", 9, 1);
 
+        let params = serde_json::json!({
+            "query": "gdmcancel",
+            "mode": "prefix",
+            "limit": 3,
+            "include_desc": true
+        });
         let out = dispatcher
-            .dispatch_skill(
-                &client,
-                "find",
-                serde_json::json!({
-                    "query": "gdmcancel",
-                    "mode": "prefix",
-                    "limit": 3,
-                    "include_desc": true
-                }),
-            )
+            .dispatch_skill(&client, "find", params)
             .expect("skill.find must answer from an empty local finder");
 
         match saved {
