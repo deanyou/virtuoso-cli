@@ -14,6 +14,11 @@ plots/
 # Async sim job output dirs (8-char UUID)
 [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/
 libManager.log
+libManager.log.cdslck
+
+# EDA scratch files from a local workarea (never commit)
+/cds.lib
+/input.log
 
 # Spectre simulation artifacts
 input.ahdlSimDB/
@@ -33,6 +38,7 @@ gmid_test*.log
 # Understand Anything (UA) — commit graph, ignore intermediates
 .ua/intermediate/
 .ua/diff-overlay.json
+.ua/.trash-*/
 
 # Verification skill evidence dirs (hostnames, ports, ssh key paths)
 .verify-artifacts/
