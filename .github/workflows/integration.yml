@@ -32,7 +32,7 @@ jobs:
         features: [default, native-ssh]
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/pinned-rust
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build ${{ matrix.features != 'default' && format('--features {0}', matrix.features) || '' }}

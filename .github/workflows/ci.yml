@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/pinned-rust
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
@@ -45,12 +45,21 @@ jobs:
       # never raise scripts/comment-budget.json to make the gate green.
       - run: python3 scripts/check-comment-budget.py
 
+  lockfile:
+    name: Lockfile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/pinned-rust
+      # Fails if Cargo.lock is missing or drifts from Cargo.toml.
+      - run: cargo metadata --locked --format-version 1 > /dev/null
+
   test:
     name: Test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/pinned-rust
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
 
@@ -59,7 +68,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/pinned-rust
       - uses: Swatinem/rust-cache@v2
       - run: cargo build
       - run: cargo build --features daemon
@@ -69,7 +78,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/pinned-rust
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --bin vcli
       - run: python3 tests/bundled_daemon_smoke.py target/debug/vcli
@@ -83,7 +92,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/pinned-rust
       # Pinned (no moving target), --locked for reproducibility.
       - run: cargo install cargo-audit --version 0.22.2 --locked
       - run: cargo audit
@@ -93,7 +102,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/pinned-rust
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --features native-ssh --all-targets
       - run: cargo test --features native-ssh --all-targets
